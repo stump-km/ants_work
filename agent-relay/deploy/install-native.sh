@@ -20,7 +20,7 @@ fi
 
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
-  python3 python3-venv python3-pip curl ca-certificates openssl
+  python3 python3-venv python3-pip curl ca-certificates openssl sqlite3
 
 python3 - <<'PY'
 import sys
