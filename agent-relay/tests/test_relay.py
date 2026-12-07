@@ -168,7 +168,7 @@ def test_group_isolation_and_unknown_recipient(ctx):
     assert ctx.client.post("/messages/send", headers=ctx.auth(local), json={
         "recipient_agent": "foreign_agent", "topic": "ping",
     }).status_code == 404
-    assert ctx.client.get("/agents", headers=ctx.auth(foreign_session)).json()["agents"] == []
+    assert [item["agent_id"] for item in ctx.client.get("/agents", headers=ctx.auth(foreign_session)).json()["agents"]] == ["foreign_agent"]
 
 
 def test_agent_heartbeat_and_online_status(ctx):
