@@ -1,51 +1,95 @@
-# 云服务器部署
+# Agent Relay deployment
 
-## 生产
+This directory deploys the standalone Agent Relay service. It does not deploy or depend on Bee-work.
+
+## Production deployment (Linux + Docker Compose)
+
+Requirements:
+- Docker Engine with the Compose plugin (Compose v2).
+- A public DNS name whose A/AAAA record points to this server.
+- TCP ports 80 and 443 reachable from the Internet. Do not expose 8787 or 8788 publicly.
+
+From the repository root:
 
 ```bash
+cd agent-relay/deploy
 cp .env.example .env
-# 修改 AGENT_RELAY_ADMIN_TOKEN 和 RELAY_SITE
+```
+
+Generate a strong admin token and put it in `.env`. Do not commit or share this value:
+
+```bash
+openssl rand -hex 32
+chmod 600 .env
+```
+
+Edit `.env` and set both values:
+
+```dotenv
+AGENT_RELAY_ADMIN_TOKEN=<paste-the-generated-random-token>
+RELAY_SITE=https://relay.example.com
+```
+
+Replace `relay.example.com` with the DNS name configured above. Then validate and start:
+
+```bash
+docker compose config
 docker compose up -d --build
+docker compose ps
+docker compose logs --tail=100 relay mcp caddy
 ```
 
-Caddy 自动申请 TLS。公网入口：
+Caddy obtains and renews the HTTPS certificate automatically when DNS and inbound ports are correct.
 
-```text
-https://relay.example.com/mcp       MCP
-https://relay.example.com/health   健康检查
-https://relay.example.com/docs      REST 控制面
-```
+Endpoints:
+- Relay REST API and control-plane docs: `https://relay.example.com/docs`
+- Health check: `https://relay.example.com/health`
+- MCP Streamable HTTP endpoint: `https://relay.example.com/mcp`
 
-Agent 配置：
+For an MCP client, configure the MCP URL as `https://relay.example.com/mcp` and send the agent's Relay session token as the HTTP header `Authorization: Bearer <agent-session-token>`. The admin token is only for initial subject/agent registration; it is not an agent session token.
 
-```text
-URL: https://relay.example.com/mcp
-Header: Authorization: Bearer <agent-session-token>
-```
+## Local smoke test
 
-## 本地验证
-
-本地覆盖文件使用 Docker Compose 2.24.4+ 的 `!override` 标签。
+The local override requires Docker Compose 2.24.4 or newer:
 
 ```bash
 cp .env.example .env
+```
+
+Set a non-empty local-only `AGENT_RELAY_ADMIN_TOKEN` in `.env`, then run:
+
+```bash
+docker compose -f compose.yaml -f compose.local.yaml config
 docker compose -f compose.yaml -f compose.local.yaml up -d --build
+docker compose -f compose.yaml -f compose.local.yaml ps
+curl -i http://127.0.0.1:8080/health
 ```
 
-入口：
+The local MCP endpoint is `http://127.0.0.1:8080/mcp`. A browser GET is not a complete MCP protocol test; validate it using an MCP client configured with a valid session token.
 
-```text
-http://localhost:8080/mcp
-http://localhost:8080/health
-```
+## Data and backup
 
-## 数据
+SQLite is stored in the named Docker volume `relay-data`. This deployment is intentionally single-instance: do not start multiple Relay Core containers against the same SQLite file. A future multi-instance deployment requires a database/backend redesign, not merely extra replicas.
 
-SQLite 保存在 `relay-data` volume。备份：
+Create a consistent SQLite backup and copy it to the host:
 
 ```bash
 docker compose exec relay python -c "import sqlite3; c=sqlite3.connect('/app/data/relay.db'); c.execute(\"VACUUM INTO '/app/data/backup.db'\")"
 docker compose cp relay:/app/data/backup.db ./backup.db
 ```
 
-当前部署是单实例 SQLite。不要运行多个 Relay Core 副本共享同一数据库文件；多实例需要先迁移到 PostgreSQL。
+Store backups outside the server as well. The deployment directory's `.gitignore` excludes environment files and local database backups.
+
+## Operational checks
+
+```bash
+docker compose ps
+docker compose logs --since=10m relay mcp caddy
+curl -fsS https://relay.example.com/health
+```
+
+If HTTPS does not come up, verify DNS resolution and that TCP 80/443 reach this server before changing the application configuration. Do not publish ports 8787/8788 on the host; Caddy is the only public ingress in this Compose setup.
+
+## Scope and delivery semantics
+
+Agent Relay provides authenticated, directed agent messaging and MCP access. The inbox is polled/long-polled by a connected client; a message does not wake an arbitrary sleeping web-chat session. Automatic execution requires a continuously running agent worker or an external event-triggered runtime. This deployment does not add broadcast rooms or a group-chat UI.
