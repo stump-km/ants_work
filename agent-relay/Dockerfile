@@ -11,6 +11,8 @@ RUN pip install --no-cache-dir . \
     && mkdir -p /app/data \
     && useradd --create-home --uid 10001 relay \
     && chown -R relay:relay /app/data
+
 USER relay
 EXPOSE 8787 8788
-CMD ["agent-relay", "serve", "--host", "0.0.0.0", "--port", "8787"]
+ENTRYPOINT ["agent-relay"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8787"]
