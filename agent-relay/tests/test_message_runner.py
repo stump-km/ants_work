@@ -54,6 +54,7 @@ def test_message_worker_long_poll_execute_reply_and_ack():
             sb = admin.open_session("agent_b", b["confirmation"], "agent_b", b["confirmation"])
             mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
             seen: list[dict] = []
+            sent_ids: list[str] = []
 
             async def execute(message):
                 seen.append(message)
@@ -75,6 +76,7 @@ def test_message_worker_long_poll_execute_reply_and_ack():
                     sa["session_token"], "agent_b", "test.request",
                     {"text": "hello"}, idempotency_key="test-message-001",
                 )
+                sent_ids.append(sent["id"])
                 result = await worker_task
                 assert result and result["state"] == "processed"
                 assert result["processed"] == 1
@@ -85,7 +87,7 @@ def test_message_worker_long_poll_execute_reply_and_ack():
             replies = [m for m in received["messages"] if m["topic"] == "message.reply"]
             assert len(replies) == 1
             assert replies[0]["payload"]["answer"] == "processed:hello"
-            assert replies[0]["reply_to"] == sent["id"] if "sent" in locals() else True
+            assert replies[0]["reply_to"] == sent_ids[0]
             assert admin.inbox(sb["session_token"])["messages"] == []
         finally:
             for server in servers:
