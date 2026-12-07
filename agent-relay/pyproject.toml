@@ -20,7 +20,6 @@ test = ["pytest>=8,<10", "httpx>=0.27,<1"]
 
 [project.scripts]
 agent-relay = "agent_relay.__main__:main"
-agent-relay-worker = "agent_relay.worker:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_relay*"]
