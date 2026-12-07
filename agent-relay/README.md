@@ -112,7 +112,7 @@ B 的接收端调用 `relay_inbox`（或 REST `GET /messages/inbox`）取得消�
 - 当前采用单机 SQLite；单实例适合 2 vCPU / 4 GB VPS 的轻量消息服务。多实例部署前应迁移到支持并发写入的数据库。
 - 每个 Agent 当前限制一个活跃 Session；同一身份多消费者需要先定义竞争消费与投递租约语义。
 
-部署模板见 [deploy/README.md](deploy/README.md)。架构边界与接入细节见 [docs/MCP.md](docs/MCP.md)。
+部署模板（含无 Docker 的 systemd 部署）见 [deploy/README.md](deploy/README.md)。架构边界与接入细节见 [docs/MCP.md](docs/MCP.md)。
 
 ## 测试
 
