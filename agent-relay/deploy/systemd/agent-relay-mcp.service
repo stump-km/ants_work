@@ -1,0 +1,23 @@
+[Unit]
+Description=Agent Relay MCP HTTP Front End
+After=network.target agent-relay.service
+Requires=agent-relay.service
+
+[Service]
+Type=simple
+User=agentrelay
+Group=agentrelay
+Environment=AGENT_RELAY_URL=http://127.0.0.1:8787
+WorkingDirectory=/opt/agent-relay
+ExecStart=/opt/agent-relay/.venv/bin/agent-relay mcp --transport streamable-http --host 127.0.0.1 --port 8788 --base-url http://127.0.0.1:8787
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

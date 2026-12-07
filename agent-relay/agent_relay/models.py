@@ -25,18 +25,10 @@ class SessionOpen(BaseModel):
     group_id: Identifier = "default"
 
 
-class SessionRoleChange(BaseModel):
-    role: Literal["participant"]
-
-
 class SubjectChange(BaseModel):
     subject_id: Identifier
     confirmation: str = Field(min_length=1, max_length=512)
     agent_confirmation: str | None = Field(default=None, max_length=512)
-
-
-class OrchestratorTransfer(BaseModel):
-    to_session_id: Identifier
 
 
 class MessageSend(BaseModel):
@@ -57,34 +49,6 @@ class MessageSend(BaseModel):
 
 class MessageAck(BaseModel):
     message_id: str = Field(min_length=1, max_length=128)
-
-
-class TaskCreate(MessageSend):
-    timeout_seconds: int = Field(default=300, ge=5, le=86400)
-    max_attempts: int = Field(default=1, ge=1, le=10)
-
-
-class TaskHeartbeat(BaseModel):
-    lease_id: str = Field(min_length=1, max_length=128)
-
-
-class TaskComplete(BaseModel):
-    lease_id: str = Field(min_length=1, max_length=128)
-    result: dict[str, Any] = Field(default_factory=dict)
-
-    @field_validator("result")
-    @classmethod
-    def valid_result(cls, value: dict[str, Any]) -> dict[str, Any]:
-        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        if len(encoded.encode("utf-8")) > 262_144:
-            raise ValueError("result exceeds 256 KiB")
-        return value
-
-
-class TaskFail(BaseModel):
-    lease_id: str = Field(min_length=1, max_length=128)
-    error: str = Field(min_length=1, max_length=2000)
-    retry: bool | None = None
 
 
 class AgentHeartbeat(BaseModel):

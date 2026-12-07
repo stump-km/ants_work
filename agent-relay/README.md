@@ -24,7 +24,7 @@ Relay 不选择模型、不调用 LLM、不决定谁执行，也不要求部署�
 - `reply_to` 关联请求与回复；回复仍然是一条普通消息。
 - ACK 处理确认；幂等键用于发送端网络重试去重。
 - MCP Streamable HTTP / stdio 接入，以及 REST API。
-- SQLite 单机持久化；适用于轻量 VPS 部署。
+- SQLite 单机持久化；支持原生 systemd 部署，无需 Docker，也提供可选 Docker Compose 配置。
 
 ## 快速启动
 
@@ -112,7 +112,7 @@ B 的接收端调用 `relay_inbox`（或 REST `GET /messages/inbox`）取得消�
 - 当前采用单机 SQLite；单实例适合 2 vCPU / 4 GB VPS 的轻量消息服务。多实例部署前应迁移到支持并发写入的数据库。
 - 每个 Agent 当前限制一个活跃 Session；同一身份多消费者需要先定义竞争消费与投递租约语义。
 
-部署模板见 [deploy/README.md](deploy/README.md)。架构边界与接入细节见 [docs/MCP.md](docs/MCP.md)。
+部署模板（含无 Docker 的 systemd 部署）见 [deploy/README.md](deploy/README.md)。架构边界与接入细节见 [docs/MCP.md](docs/MCP.md)。
 
 ## 测试
 

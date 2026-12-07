@@ -98,25 +98,6 @@ class RelayClient:
     def revoke_session(self, session_id: str, token: str) -> dict[str, Any]:
         return self._request("POST", f"/sessions/{session_id}/revoke", token=token)
 
-    def set_participant(self, session_id: str, token: str) -> dict[str, Any]:
-        return self._request(
-            "POST", f"/sessions/{session_id}/role", {"role": "participant"}, token
-        )
-
-    def orchestrator(self, token: str, group_id: str = "default") -> dict[str, Any]:
-        return self._request("GET", f"/orchestrator?group_id={group_id}", token=token)
-
-    def claim_orchestrator(self, token: str) -> dict[str, Any]:
-        return self._request("POST", "/orchestrator/claim", token=token)
-
-    def transfer_orchestrator(self, token: str, to_session_id: str) -> dict[str, Any]:
-        return self._request(
-            "POST", "/orchestrator/transfer", {"to_session_id": to_session_id}, token
-        )
-
-    def release_orchestrator(self, token: str) -> dict[str, Any]:
-        return self._request("POST", "/orchestrator/release", token=token)
-
     def agents(self, token: str) -> dict[str, Any]:
         return self._request("GET", "/agents", token=token)
 
@@ -163,35 +144,3 @@ class RelayClient:
     def ack_batch(self, token: str, message_ids: list[str]) -> dict[str, Any]:
         return self._request("POST", "/messages/ack_batch", {"message_ids": message_ids}, token)
 
-    def publish_task(
-        self, token: str, recipient_agent: str, topic: str, payload: dict[str, Any] | None = None,
-        timeout_seconds: int = 300, max_attempts: int = 1, idempotency_key: str | None = None,
-    ) -> dict[str, Any]:
-        return self._request(
-            "POST", "/tasks",
-            {"recipient_agent": recipient_agent, "topic": topic, "payload": payload or {},
-             "timeout_seconds": timeout_seconds, "max_attempts": max_attempts,
-             "idempotency_key": idempotency_key}, token,
-        )
-
-    def wait_task(self, token: str, wait_seconds: int = 0) -> dict[str, Any]:
-        return self._request("GET", f"/tasks/wait?wait_seconds={wait_seconds}", token=token)
-
-    def get_task(self, token: str, task_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/tasks/{task_id}", token=token)
-
-    def heartbeat_task(self, token: str, task_id: str, lease_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/tasks/{task_id}/heartbeat", {"lease_id": lease_id}, token)
-
-    def complete_task(self, token: str, task_id: str, lease_id: str, result: dict[str, Any]) -> dict[str, Any]:
-        return self._request(
-            "POST", f"/tasks/{task_id}/complete", {"lease_id": lease_id, "result": result}, token,
-        )
-
-    def fail_task(self, token: str, task_id: str, lease_id: str, error: str, retry: bool | None = None) -> dict[str, Any]:
-        return self._request(
-            "POST", f"/tasks/{task_id}/fail", {"lease_id": lease_id, "error": error, "retry": retry}, token,
-        )
-
-    def cancel_task(self, token: str, task_id: str) -> dict[str, Any]:
-        return self._request("POST", f"/tasks/{task_id}/cancel", token=token)

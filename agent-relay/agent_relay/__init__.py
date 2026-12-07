@@ -1,3 +1,3 @@
-"""Agent Relay: cloud-ready MCP gateway for agent messaging and tasks."""
+"""Agent Relay: lightweight message routing for independent agents."""
 
-__version__ = "0.4.0"
+__version__ = "1.0.0"

@@ -10,6 +10,8 @@ services:
     volumes:
       - relay-data:/app/data
     restart: unless-stopped
+    mem_limit: 768m
+    cpus: 1.0
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -32,6 +34,8 @@ services:
       relay:
         condition: service_healthy
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.5
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -52,6 +56,8 @@ services:
       - mcp
       - relay
     restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.25
 
 volumes:
   relay-data:

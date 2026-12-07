@@ -23,15 +23,9 @@ from .models import (
     MessageBatchAck,
     MessageBatchSend,
     MessageSend,
-    OrchestratorTransfer,
     SessionOpen,
-    SessionRoleChange,
     SubjectChange,
     SubjectCreate,
-    TaskComplete,
-    TaskCreate,
-    TaskFail,
-    TaskHeartbeat,
 )
 from .security import new_token, public_origin, token_hash, token_matches
 
@@ -66,7 +60,7 @@ class RequestGuard:
 
 
 def session_public(row: sqlite3.Row) -> dict[str, Any]:
-    return {key: row[key] for key in ("session_id", "subject_id", "agent_id", "group_id", "role", "created_at")}
+    return {key: row[key] for key in ("session_id", "subject_id", "agent_id", "group_id", "created_at")}
 
 
 def message_public(row: sqlite3.Row) -> dict[str, Any]:
@@ -78,22 +72,6 @@ def message_public(row: sqlite3.Row) -> dict[str, Any]:
     return result
 
 
-def task_public(row: sqlite3.Row) -> dict[str, Any]:
-    result = {key: row[key] for key in (
-        "id", "message_id", "group_id", "sender_subject", "recipient_agent", "state",
-        "attempt", "max_attempts", "timeout_seconds", "lease_id", "lease_expires",
-        "next_attempt_at", "created_at", "started_at", "completed_at",
-    )}
-    result.update({
-        "topic": row["topic"], "payload": json.loads(row["payload"]),
-        "result": json.loads(row["result"]) if row["result"] else None,
-        "error": row["error"],
-    })
-    return result
-
-
-TASK_SELECT = """SELECT t.*, m.topic, m.payload, m.sender_agent, m.sender_session, m.seq AS message_seq
-    FROM tasks t JOIN messages m ON m.id = t.message_id"""
 
 
 def create_app(
@@ -109,21 +87,15 @@ def create_app(
     async def lifespan(app: FastAPI):
         store = Store(db_path, synchronous)
         app.state.store = store
-        reaper = asyncio.create_task(reap_expired_tasks(store))
         try:
             yield
         finally:
-            reaper.cancel()
-            try:
-                await reaper
-            except asyncio.CancelledError:
-                pass
             store.close()
 
     app = FastAPI(
         title="Agent Relay",
-        version="0.4.0",
-        description="Cloud-ready MCP gateway for agent messaging and leased task execution.",
+        version="1.0.0",
+        description="Lightweight message routing and reply service for independent agents.",
         lifespan=lifespan,
     )
     app.state.admin_hash = token_hash(admin_token) if admin_token else None
@@ -210,7 +182,7 @@ def create_app(
 
     @app.get("/health", response_model=dict)
     async def health():
-        return {"ok": True, "service": "agent-relay", "version": "0.4.0"}
+        return {"ok": True, "service": "agent-relay", "version": "1.0.0"}
 
     # ------------------------------------------------------------------
     # OAuth 2.0 authorization server (RFC 6749 / 7636 / 7591 / 8414 / 9728)
@@ -568,16 +540,15 @@ subject was created). Nothing is stored in the browser.</p>
             if session["agent_id"]:
                 confirm_agent(conn, request, session["agent_id"], body.agent_confirmation, subject["group_id"])
             token = new_token()
-            conn.execute("DELETE FROM orchestration_grants WHERE session_id = ?", (session_id,))
             conn.execute(
-                """UPDATE sessions SET subject_id = ?, group_id = ?, role = 'participant', token_hash = ?
+                """UPDATE sessions SET subject_id = ?, group_id = ?, token_hash = ?
                    WHERE session_id = ?""",
                 (subject["subject_id"], subject["group_id"], token_hash(token), session_id),
             )
             result = session_public(conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone())
         return {
             **result, "session_token": token,
-            "notice": "Subject changed. Previous token and orchestration grant were revoked.",
+            "notice": "Subject changed. Previous token was revoked.",
         }
 
     @app.post("/sessions/{session_id}/revoke", response_model=dict)
@@ -585,78 +556,8 @@ subject was created). Nothing is stored in the browser.</p>
         store: Store = app.state.store
         with store.write() as conn:
             authenticate(conn, authorization, session_id)
-            conn.execute("DELETE FROM orchestration_grants WHERE session_id = ?", (session_id,))
             conn.execute("UPDATE sessions SET revoked_at = ? WHERE session_id = ?", (now_ms(), session_id))
         return {"revoked": True, "session_id": session_id}
-
-    @app.post("/sessions/{session_id}/role", response_model=dict)
-    async def change_role(session_id: str, body: SessionRoleChange, authorization: str | None = Header(default=None)):
-        store: Store = app.state.store
-        with store.write() as conn:
-            authenticate(conn, authorization, session_id)
-            conn.execute("DELETE FROM orchestration_grants WHERE session_id = ?", (session_id,))
-            conn.execute("UPDATE sessions SET role = 'participant' WHERE session_id = ?", (session_id,))
-        return {"session_id": session_id, "role": body.role}
-
-    @app.get("/orchestrator", response_model=dict)
-    async def get_orchestrator(group_id: str = "default", authorization: str | None = Header(default=None)):
-        with app.state.store.read() as conn:
-            session = authenticate(conn, authorization)
-            if session["group_id"] != group_id:
-                raise HTTPException(status.HTTP_403_FORBIDDEN, "Wrong group")
-            grant = conn.execute("SELECT * FROM orchestration_grants WHERE group_id = ?", (group_id,)).fetchone()
-            return {"group_id": group_id, "orchestrator": dict(grant) if grant else None}
-
-    @app.post("/orchestrator/claim", status_code=201, response_model=dict)
-    async def claim_orchestrator(authorization: str | None = Header(default=None)):
-        store: Store = app.state.store
-        with store.write() as conn:
-            session = authenticate(conn, authorization)
-            current = conn.execute("SELECT * FROM orchestration_grants WHERE group_id = ?", (session["group_id"],)).fetchone()
-            if current:
-                if current["session_id"] != session["session_id"]:
-                    raise HTTPException(status.HTTP_409_CONFLICT, "An orchestrator already exists; request an explicit transfer")
-                conn.execute("UPDATE sessions SET role = 'orchestrator' WHERE session_id = ?", (session["session_id"],))
-            else:
-                conn.execute(
-                    "INSERT INTO orchestration_grants (group_id, session_id, subject_id, agent_id, granted_at) VALUES (?, ?, ?, ?, ?)",
-                    (session["group_id"], session["session_id"], session["subject_id"], session["agent_id"], now_ms()),
-                )
-                conn.execute("UPDATE sessions SET role = 'orchestrator' WHERE session_id = ?", (session["session_id"],))
-        return {"group_id": session["group_id"], "claimed": True, "transferred": False}
-
-    @app.post("/orchestrator/transfer", response_model=dict)
-    async def transfer_orchestrator(body: OrchestratorTransfer, authorization: str | None = Header(default=None)):
-        store: Store = app.state.store
-        with store.write() as conn:
-            session = authenticate(conn, authorization)
-            grant = conn.execute("SELECT * FROM orchestration_grants WHERE group_id = ?", (session["group_id"],)).fetchone()
-            if not grant or grant["session_id"] != session["session_id"]:
-                raise HTTPException(status.HTTP_403_FORBIDDEN, "Only current orchestrator may transfer")
-            target = conn.execute(
-                "SELECT * FROM sessions WHERE session_id = ? AND revoked_at IS NULL", (body.to_session_id,)
-            ).fetchone()
-            if not target or target["group_id"] != session["group_id"]:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Target session not found in group")
-            conn.execute(
-                "UPDATE orchestration_grants SET session_id = ?, subject_id = ?, agent_id = ?, granted_at = ? WHERE group_id = ?",
-                (target["session_id"], target["subject_id"], target["agent_id"], now_ms(), session["group_id"]),
-            )
-            conn.execute("UPDATE sessions SET role = 'participant' WHERE session_id = ?", (session["session_id"],))
-            conn.execute("UPDATE sessions SET role = 'orchestrator' WHERE session_id = ?", (target["session_id"],))
-        return {"group_id": session["group_id"], "transferred": True, "from_session": session["session_id"], "to_session": target["session_id"]}
-
-    @app.post("/orchestrator/release", response_model=dict)
-    async def release_orchestrator(authorization: str | None = Header(default=None)):
-        store: Store = app.state.store
-        with store.write() as conn:
-            session = authenticate(conn, authorization)
-            grant = conn.execute("SELECT * FROM orchestration_grants WHERE group_id = ?", (session["group_id"],)).fetchone()
-            if grant and grant["session_id"] != session["session_id"]:
-                raise HTTPException(status.HTTP_403_FORBIDDEN, "Session does not own orchestration")
-            conn.execute("DELETE FROM orchestration_grants WHERE group_id = ?", (session["group_id"],))
-            conn.execute("UPDATE sessions SET role = 'participant' WHERE session_id = ?", (session["session_id"],))
-        return {"released": True, "session_id": session["session_id"]}
 
     @app.post("/agents/heartbeat", response_model=dict)
     async def agent_heartbeat(body: AgentHeartbeat, authorization: str | None = Header(default=None)):
@@ -852,269 +753,5 @@ subject was created). Nothing is stored in the browser.</p>
                     (now_ms(), body.message_id),
                 )
         return {"message_id": body.message_id, "status": "processed"}
-
-    def task_event(conn: sqlite3.Connection, task_id: str, kind: str, actor: str, detail: dict[str, Any] | None = None):
-        conn.execute(
-            "INSERT INTO task_events (task_id, kind, actor, detail, created_at) VALUES (?, ?, ?, ?, ?)",
-            (task_id, kind, actor, json.dumps(detail or {}, ensure_ascii=False), now_ms()),
-        )
-
-    def task_row(conn: sqlite3.Connection, task_id: str):
-        return conn.execute(f"{TASK_SELECT} WHERE t.id = ?", (task_id,)).fetchone()
-
-    def can_read_task(conn: sqlite3.Connection, session: sqlite3.Row, task: sqlite3.Row) -> bool:
-        if session["subject_id"] == task["sender_subject"] or session["agent_id"] == task["recipient_agent"]:
-            return True
-        grant = conn.execute(
-            "SELECT 1 FROM orchestration_grants WHERE group_id = ? AND session_id = ?",
-            (session["group_id"], session["session_id"]),
-        ).fetchone()
-        return bool(grant)
-
-    def recover_expired_tasks(
-        conn: sqlite3.Connection, timestamp: int, agent_id: str | None = None, group_id: str | None = None,
-    ) -> int:
-        where = "t.state = 'running' AND t.lease_expires <= ?"
-        params: list[Any] = [timestamp]
-        if agent_id is not None:
-            where += " AND t.recipient_agent = ?"
-            params.append(agent_id)
-        if group_id is not None:
-            where += " AND t.group_id = ?"
-            params.append(group_id)
-        expired = conn.execute(f"{TASK_SELECT} WHERE {where}", params).fetchall()
-        for task in expired:
-            if task["attempt"] >= task["max_attempts"]:
-                conn.execute(
-                    "UPDATE tasks SET state = 'failed', error = 'lease expired', completed_at = ?, lease_expires = NULL WHERE id = ?",
-                    (timestamp, task["id"]),
-                )
-                conn.execute("UPDATE messages SET status = 'processed', processed_at = ? WHERE id = ?", (timestamp, task["message_id"]))
-                task_event(conn, task["id"], "failed", "lease", {"reason": "timeout"})
-                notify_task_result(conn, task, "task.failed", {
-                    "task_id": task["id"], "error": "lease expired", "attempt": task["attempt"],
-                })
-            else:
-                conn.execute(
-                    "UPDATE tasks SET state = 'queued', error = 'lease expired', lease_id = NULL, lease_expires = NULL, next_attempt_at = ? WHERE id = ?",
-                    (timestamp, task["id"]),
-                )
-                task_event(conn, task["id"], "retrying", "lease", {"reason": "timeout"})
-        return len(expired)
-
-    async def reap_expired_tasks(store: Store):
-        while True:
-            timestamp = now_ms()
-            with store.read() as conn:
-                expired = conn.execute(
-                    "SELECT 1 FROM tasks WHERE state = 'running' AND lease_expires <= ? LIMIT 1", (timestamp,)
-                ).fetchone()
-            if expired:
-                with store.write() as conn:
-                    recover_expired_tasks(conn, now_ms())
-            await asyncio.sleep(1)
-
-    def notify_task_result(conn: sqlite3.Connection, task: sqlite3.Row, topic: str, payload: dict[str, Any]):
-        if not task["sender_agent"]:
-            return
-        recipient_session = conn.execute(
-            "SELECT session_id FROM sessions WHERE agent_id = ? AND revoked_at IS NULL", (task["recipient_agent"],)
-        ).fetchone()
-        if not recipient_session:
-            return
-        conn.execute(
-            """INSERT INTO messages
-               (id, sender_subject, sender_session, sender_agent, recipient_agent, group_id,
-                topic, payload, reply_to, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
-            ("msg_" + uuid.uuid4().hex, task["recipient_agent"], recipient_session["session_id"],
-             task["recipient_agent"], task["sender_agent"], task["group_id"], topic,
-             json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
-             task["message_id"], now_ms()),
-        )
-
-    @app.post("/tasks", status_code=201, response_model=dict)
-    async def publish_task(body: TaskCreate, authorization: str | None = Header(default=None)):
-        with app.state.store.write() as conn:
-            session = authenticate(conn, authorization)
-            fingerprint = hashlib.sha256(json.dumps(
-                [body.recipient_agent, body.topic, body.payload, body.reply_to,
-                 body.timeout_seconds, body.max_attempts],
-                ensure_ascii=False, separators=(",", ":"), allow_nan=False, sort_keys=True,
-            ).encode("utf-8")).hexdigest()
-            if body.idempotency_key:
-                existing = conn.execute(
-                    f"{TASK_SELECT} WHERE m.idempotency_key = ?", (body.idempotency_key,)
-                ).fetchone()
-                if existing:
-                    if (existing["sender_subject"] != session["subject_id"]
-                            or existing["sender_session"] != session["session_id"]
-                            or existing["request_hash"] != fingerprint):
-                        raise HTTPException(status.HTTP_409_CONFLICT, "Idempotency key was used for a different task")
-                    return task_public(existing)
-                if conn.execute("SELECT 1 FROM messages WHERE idempotency_key = ?", (body.idempotency_key,)).fetchone():
-                    raise HTTPException(status.HTTP_409_CONFLICT, "Idempotency key already used by a message")
-            message = insert_message(conn, session, body)
-            task_id = "task_" + uuid.uuid4().hex
-            conn.execute(
-                """INSERT INTO tasks
-                   (id, message_id, group_id, sender_subject, recipient_agent, request_hash,
-                    max_attempts, timeout_seconds, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (task_id, message["id"], session["group_id"], session["subject_id"],
-                 body.recipient_agent, fingerprint, body.max_attempts, body.timeout_seconds, now_ms()),
-            )
-            task_event(conn, task_id, "published", session["subject_id"], {"message_id": message["id"]})
-            return task_public(task_row(conn, task_id))
-
-    @app.get("/tasks/wait", response_model=dict)
-    async def wait_task(wait_seconds: int = Query(default=0, ge=0, le=30), authorization: str | None = Header(default=None)):
-        store: Store = app.state.store
-        deadline = asyncio.get_running_loop().time() + wait_seconds
-        while True:
-            timestamp = now_ms()
-            with store.read() as conn:
-                session = authenticate(conn, authorization)
-                if not session["agent_id"]:
-                    raise HTTPException(status.HTTP_400_BAD_REQUEST, "Session has no agent")
-                has_work = conn.execute(
-                    """SELECT 1 FROM tasks WHERE recipient_agent = ? AND group_id = ? AND (
-                       (state = 'queued' AND next_attempt_at <= ?) OR
-                       (state = 'running' AND lease_expires <= ?)) LIMIT 1""",
-                    (session["agent_id"], session["group_id"], timestamp, timestamp),
-                ).fetchone()
-            if has_work:
-                with store.write() as conn:
-                    session = authenticate(conn, authorization)
-                    timestamp = now_ms()
-                    recover_expired_tasks(conn, timestamp, session["agent_id"], session["group_id"])
-                    candidate = conn.execute(
-                        """SELECT * FROM tasks WHERE recipient_agent = ? AND group_id = ?
-                           AND state = 'queued' AND next_attempt_at <= ? ORDER BY created_at, id LIMIT 1""",
-                        (session["agent_id"], session["group_id"], timestamp),
-                    ).fetchone()
-                    if candidate:
-                        lease_id = "lease_" + uuid.uuid4().hex
-                        conn.execute(
-                            """UPDATE tasks SET state = 'running', attempt = attempt + 1, lease_id = ?,
-                               lease_expires = ?, started_at = COALESCE(started_at, ?), error = NULL WHERE id = ?""",
-                            (lease_id, timestamp + candidate["timeout_seconds"] * 1000, timestamp, candidate["id"]),
-                        )
-                        conn.execute(
-                            "UPDATE messages SET status = 'delivered', delivered_at = COALESCE(delivered_at, ?) WHERE id = ?",
-                            (timestamp, candidate["message_id"]),
-                        )
-                        task_event(conn, candidate["id"], "claimed", session["agent_id"], {"lease_id": lease_id})
-                        return {"task": task_public(task_row(conn, candidate["id"]))}
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                return {"task": None}
-            await asyncio.sleep(min(0.25, remaining))
-
-    @app.get("/tasks/{task_id}", response_model=dict)
-    async def get_task(task_id: str, authorization: str | None = Header(default=None)):
-        with app.state.store.read() as conn:
-            session = authenticate(conn, authorization)
-            task = task_row(conn, task_id)
-            if not task or not can_read_task(conn, session, task):
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Task not found")
-            events = conn.execute(
-                "SELECT seq, kind, actor, detail, created_at FROM task_events WHERE task_id = ? ORDER BY seq",
-                (task_id,),
-            ).fetchall()
-            result = task_public(task)
-            result["events"] = [{**dict(event), "detail": json.loads(event["detail"])} for event in events]
-            return result
-
-    @app.post("/tasks/{task_id}/heartbeat", response_model=dict)
-    async def heartbeat_task(task_id: str, body: TaskHeartbeat, authorization: str | None = Header(default=None)):
-        with app.state.store.write() as conn:
-            session = authenticate(conn, authorization)
-            task = task_row(conn, task_id)
-            if not task or task["recipient_agent"] != session["agent_id"]:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Task not found")
-            timestamp = now_ms()
-            if task["state"] != "running" or task["lease_id"] != body.lease_id or task["lease_expires"] <= timestamp:
-                raise HTTPException(status.HTTP_409_CONFLICT, "Invalid or expired lease")
-            conn.execute(
-                "UPDATE tasks SET lease_expires = ? WHERE id = ?",
-                (timestamp + task["timeout_seconds"] * 1000, task_id),
-            )
-            return {"task_id": task_id, "lease_expires": timestamp + task["timeout_seconds"] * 1000}
-
-    @app.post("/tasks/{task_id}/complete", response_model=dict)
-    async def complete_task(task_id: str, body: TaskComplete, authorization: str | None = Header(default=None)):
-        with app.state.store.write() as conn:
-            session = authenticate(conn, authorization)
-            task = task_row(conn, task_id)
-            if not task or task["recipient_agent"] != session["agent_id"]:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Task not found")
-            if task["state"] == "succeeded" and task["lease_id"] == body.lease_id:
-                return task_public(task)
-            timestamp = now_ms()
-            if task["state"] != "running" or task["lease_id"] != body.lease_id or task["lease_expires"] <= timestamp:
-                raise HTTPException(status.HTTP_409_CONFLICT, "Invalid or expired lease")
-            conn.execute(
-                "UPDATE tasks SET state = 'succeeded', result = ?, completed_at = ?, lease_expires = NULL WHERE id = ?",
-                (json.dumps(body.result, ensure_ascii=False, separators=(",", ":"), allow_nan=False), timestamp, task_id),
-            )
-            conn.execute("UPDATE messages SET status = 'processed', processed_at = ? WHERE id = ?", (timestamp, task["message_id"]))
-            task_event(conn, task_id, "completed", session["agent_id"], {"lease_id": body.lease_id})
-            notify_task_result(conn, task, "task.completed", {"task_id": task_id, "result": body.result})
-            return task_public(task_row(conn, task_id))
-
-    @app.post("/tasks/{task_id}/fail", response_model=dict)
-    async def fail_task(task_id: str, body: TaskFail, authorization: str | None = Header(default=None)):
-        with app.state.store.write() as conn:
-            session = authenticate(conn, authorization)
-            task = task_row(conn, task_id)
-            if not task or task["recipient_agent"] != session["agent_id"]:
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Task not found")
-            if task["state"] == "failed" and task["lease_id"] == body.lease_id:
-                return task_public(task)
-            if task["state"] == "queued" and task["lease_id"] == body.lease_id and task["error"] == body.error:
-                return task_public(task)
-            timestamp = now_ms()
-            if task["state"] != "running" or task["lease_id"] != body.lease_id or task["lease_expires"] <= timestamp:
-                raise HTTPException(status.HTTP_409_CONFLICT, "Invalid or expired lease")
-            retry = body.retry if body.retry is not None else task["attempt"] < task["max_attempts"]
-            retry = retry and task["attempt"] < task["max_attempts"]
-            conn.execute(
-                """UPDATE tasks SET state = ?, error = ?, next_attempt_at = ?, completed_at = ?,
-                   lease_expires = NULL WHERE id = ?""",
-                ("queued" if retry else "failed", body.error, timestamp if retry else task["next_attempt_at"],
-                 None if retry else timestamp, task_id),
-            )
-            if not retry:
-                conn.execute("UPDATE messages SET status = 'processed', processed_at = ? WHERE id = ?", (timestamp, task["message_id"]))
-            task_event(conn, task_id, "retrying" if retry else "failed", session["agent_id"], {"error": body.error})
-            if not retry:
-                notify_task_result(conn, task, "task.failed", {"task_id": task_id, "error": body.error})
-            return task_public(task_row(conn, task_id))
-
-    @app.post("/tasks/{task_id}/cancel", response_model=dict)
-    async def cancel_task(task_id: str, authorization: str | None = Header(default=None)):
-        with app.state.store.write() as conn:
-            session = authenticate(conn, authorization)
-            task = task_row(conn, task_id)
-            if not task or not can_read_task(conn, session, task):
-                raise HTTPException(status.HTTP_404_NOT_FOUND, "Task not found")
-            if session["subject_id"] != task["sender_subject"]:
-                grant = conn.execute(
-                    "SELECT 1 FROM orchestration_grants WHERE group_id = ? AND session_id = ?",
-                    (session["group_id"], session["session_id"]),
-                ).fetchone()
-                if not grant:
-                    raise HTTPException(status.HTTP_403_FORBIDDEN, "Only sender or orchestrator may cancel")
-            if task["state"] in {"succeeded", "failed", "cancelled"}:
-                raise HTTPException(status.HTTP_409_CONFLICT, "Task is already terminal")
-            timestamp = now_ms()
-            conn.execute(
-                "UPDATE tasks SET state = 'cancelled', completed_at = ?, lease_expires = NULL WHERE id = ?",
-                (timestamp, task_id),
-            )
-            conn.execute("UPDATE messages SET status = 'processed', processed_at = ? WHERE id = ?", (timestamp, task["message_id"]))
-            task_event(conn, task_id, "cancelled", session["subject_id"])
-            notify_task_result(conn, task, "task.failed", {"task_id": task_id, "error": "cancelled"})
-            return task_public(task_row(conn, task_id))
 
     return app

@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS subjects (
     subject_id TEXT PRIMARY KEY,
@@ -21,17 +21,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     subject_id TEXT NOT NULL REFERENCES subjects(subject_id),
     agent_id TEXT,
     group_id TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('participant', 'orchestrator')),
+    role TEXT NOT NULL DEFAULT 'participant' CHECK (role = 'participant'),
     token_hash TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
     revoked_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS orchestration_grants (
-    group_id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL REFERENCES sessions(session_id),
-    subject_id TEXT NOT NULL REFERENCES subjects(subject_id),
-    agent_id TEXT,
-    granted_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,38 +55,6 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     last_seen_at INTEGER,
     created_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS tasks (
-    id TEXT PRIMARY KEY,
-    message_id TEXT NOT NULL UNIQUE REFERENCES messages(id),
-    group_id TEXT NOT NULL,
-    sender_subject TEXT NOT NULL REFERENCES subjects(subject_id),
-    recipient_agent TEXT NOT NULL,
-    request_hash TEXT NOT NULL,
-    state TEXT NOT NULL DEFAULT 'queued'
-        CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
-    attempt INTEGER NOT NULL DEFAULT 0,
-    max_attempts INTEGER NOT NULL DEFAULT 1,
-    timeout_seconds INTEGER NOT NULL DEFAULT 300,
-    lease_id TEXT,
-    lease_expires INTEGER,
-    next_attempt_at INTEGER NOT NULL DEFAULT 0,
-    result TEXT,
-    error TEXT,
-    created_at INTEGER NOT NULL,
-    started_at INTEGER,
-    completed_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS task_events (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    task_id TEXT NOT NULL REFERENCES tasks(id),
-    kind TEXT NOT NULL,
-    actor TEXT NOT NULL,
-    detail TEXT,
-    created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_tasks_queue
-    ON tasks(recipient_agent, state, next_attempt_at, lease_expires);
-CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, seq);
 CREATE TABLE IF NOT EXISTS oauth_clients (
     client_id TEXT PRIMARY KEY,
     client_name TEXT,
@@ -134,9 +95,13 @@ def init_db(conn: sqlite3.Connection) -> None:
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
     if "request_hash" not in columns:
         conn.execute("ALTER TABLE messages ADD COLUMN request_hash TEXT")
-    task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
-    if "request_hash" not in task_columns:
-        conn.execute("ALTER TABLE tasks ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''")
+    # Remove legacy execution/orchestration state. Messages remain intact.
+    conn.execute("DROP TABLE IF EXISTS task_events")
+    conn.execute("DROP TABLE IF EXISTS tasks")
+    conn.execute("DROP TABLE IF EXISTS orchestration_grants")
+    session_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "role" in session_columns:
+        conn.execute("UPDATE sessions SET role = 'participant' WHERE role != 'participant'")
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -144,7 +109,7 @@ def init_db(conn: sqlite3.Connection) -> None:
 
 
 class Store:
-    """One guarded connection: removes per-request setup and closes auth/action races."""
+    """One guarded SQLite connection; auth and writes share one transaction lock."""
 
     def __init__(self, db_path: str, synchronous: str = "NORMAL"):
         self.conn = connect(db_path, synchronous)
