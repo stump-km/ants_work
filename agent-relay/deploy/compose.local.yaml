@@ -1,0 +1,6 @@
+services:
+  caddy:
+    environment:
+      RELAY_SITE: http://localhost:8080
+    ports: !override
+      - "8080:80"

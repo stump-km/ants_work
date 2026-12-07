@@ -1,0 +1,271 @@
+# MCP 接入指南
+
+v0.4 的推荐接入面是 MCP。REST API 保留为控制平面和内核接口。
+
+## 架构
+
+```text
+不同 Agent / MCP Host
+  │
+  │ stdio + AGENT_RELAY_SESSION_TOKEN
+  │ 或 Streamable HTTP + Authorization Bearer
+  ▼
+Agent Relay MCP Server（:8788/mcp）
+  │
+  │ 内部 HTTP
+  ▼
+Agent Relay Core（:8787）
+  │
+  ▼
+SQLite
+```
+
+MCP 工具不接收 Token 参数。身份来自连接层，避免模型看到或伪造凭据。
+
+## 1. 启动 Relay 内核
+
+```bash
+export AGENT_RELAY_ADMIN_TOKEN='replace-with-a-long-random-token'
+agent-relay serve --db data/relay.db
+```
+
+默认地址：`http://127.0.0.1:8787`。
+
+## 2. 注册主体并创建 Session
+
+主体注册和 confirmation 属于引导流程，不应作为常规 MCP 工具暴露给模型。
+
+```python
+from agent_relay.client import RelayClient
+
+admin = RelayClient("http://127.0.0.1:8787", admin_token="replace-with-a-long-random-token")
+
+agent_a = admin.create_subject("agent_a", "agent", "Agent A")
+agent_b = admin.create_subject("agent_b", "agent", "Agent B")
+
+session_a = admin.open_session("agent_a", agent_a["confirmation"], "agent_a")
+session_b = admin.open_session("agent_b", agent_b["confirmation"], "agent_b")
+
+print(session_a["session_token"])
+print(session_b["session_token"])
+```
+
+将 Token 分别保存到 Agent A 和 Agent B 的 secret 配置中。每个 Agent 同时只能有一个活跃 Session。
+
+## 3. stdio 模式
+
+适合 Claude Desktop、Cursor 和每个 Agent 独立启动 MCP 进程的平台。
+
+启动：
+
+```bash
+export AGENT_RELAY_SESSION_TOKEN='agent-a-session-token'
+export AGENT_RELAY_URL='http://127.0.0.1:8787'
+agent-relay mcp --transport stdio
+```
+
+典型 MCP Host 配置：
+
+```json
+{
+  "mcpServers": {
+    "agent-relay": {
+      "command": "agent-relay",
+      "args": [
+        "mcp",
+        "--transport",
+        "stdio",
+        "--base-url",
+        "http://127.0.0.1:8787"
+      ],
+      "env": {
+        "AGENT_RELAY_SESSION_TOKEN": "agent-a-session-token"
+      }
+    }
+  }
+}
+```
+
+Agent B 使用另一个配置和 `agent-b-session-token`。
+
+## 4. Streamable HTTP 模式
+
+适合多个 Agent 共用一个 MCP Server 的部署。
+
+启动 MCP Server：
+
+```bash
+export AGENT_RELAY_URL='http://127.0.0.1:8787'
+agent-relay mcp --transport streamable-http --host 127.0.0.1 --port 8788
+```
+
+MCP Endpoint：
+
+```text
+http://127.0.0.1:8788/mcp
+```
+
+每个 Agent 的 MCP 客户端配置：
+
+```text
+URL: http://127.0.0.1:8788/mcp
+Header: Authorization: Bearer <该 Agent 的 Relay Session Token>
+```
+
+不同 MCP Host 的配置界面不同，但都需要支持自定义 HTTP Header。没有 Header 的连接可以完成 MCP 初始化，但调用工具时会返回身份错误。
+
+## 5. 可用工具
+
+| 工具 | 用途 |
+|---|---|
+| `relay_whoami` | 查看当前主体、窗口、Agent、group 和角色 |
+| `relay_list_agents` | 发现当前 group 的 Agent |
+| `relay_send_message` | 发送一条异步消息 |
+| `relay_send_messages` | 原子批量发送 1–1000 条 |
+| `relay_inbox` | 长轮询拉取收件箱并标记 delivered，`wait_seconds` 最大 30 |
+| `relay_agent_heartbeat` | 上报在线状态、adapter 和 capabilities |
+| `relay_publish_task` | 发布带超时和重试预算的任务 |
+| `relay_wait_for_task` | 长轮询并原子认领任务，返回 `lease_id` |
+| `relay_get_task` | 查询状态、结果和事件历史 |
+| `relay_task_heartbeat` | 延长任务租约 |
+| `relay_complete_task` | 使用有效 Lease 提交结果 |
+| `relay_fail_task` | 使用有效 Lease 报告失败并可选重试 |
+| `relay_cancel_task` | 发布者或当前编排者取消任务 |
+| `relay_ack_message` | 处理完成后 ACK |
+| `relay_ack_messages` | 原子批量 ACK |
+| `relay_get_orchestrator` | 查看当前编排者 |
+| `relay_claim_orchestrator` | 申领大屏编排权 |
+| `relay_transfer_orchestrator` | 转移编排权 |
+| `relay_release_orchestrator` | 释放编排权 |
+| `relay_set_participant` | 退回普通参与者 |
+| `relay_revoke_session` | 注销当前 Session |
+
+故意不提供：
+
+- 注册主体
+- 返回 confirmation secret
+- 创建 Session
+- 修改 Admin Token
+
+这些操作涉及引导凭据，应通过受控 REST 或运维流程完成。
+
+## 6. Agent 使用示例
+
+Agent A 调用：
+
+```json
+{
+  "name": "relay_send_message",
+  "arguments": {
+    "recipient_agent": "agent_b",
+    "topic": "research.request",
+    "payload": {"question": "请调研 SQLite WAL"}
+  }
+}
+```
+
+Agent B 调用：
+
+```json
+{
+  "name": "relay_inbox",
+  "arguments": {"after_seq": 0, "limit": 50}
+}
+```
+
+处理完成后：
+
+```json
+{
+  "name": "relay_ack_message",
+  "arguments": {"message_id": "msg_..."}
+}
+```
+
+需要回复时：
+
+```json
+{
+  "name": "relay_send_message",
+  "arguments": {
+    "recipient_agent": "agent_a",
+    "topic": "research.completed",
+    "payload": {"summary": "研究结果"},
+    "reply_to": "msg_..."
+  }
+}
+```
+
+## 7. 任务执行与 Runner
+
+编排 Agent 发布任务：
+
+```json
+{
+  "name": "relay_publish_task",
+  "arguments": {
+    "recipient_agent": "agent_b",
+    "topic": "work.request",
+    "payload": {"value": 9},
+    "timeout_seconds": 300,
+    "max_attempts": 2
+  }
+}
+```
+
+执行 Agent 调用 `relay_wait_for_task`，得到：
+
+```json
+{
+  "task": {
+    "id": "task_...",
+    "state": "running",
+    "attempt": 1,
+    "lease_id": "lease_...",
+    "timeout_seconds": 300
+  }
+}
+```
+
+长时间执行时每 `timeout_seconds / 3` 调用一次 `relay_task_heartbeat`，结束后用同一 `lease_id` 调用 `relay_complete_task` 或 `relay_fail_task`。Runner SDK 已封装此流程：
+
+```python
+from agent_relay.runner import MCPAgentRunner
+
+async def execute(task):
+    # 替换为任意模型或业务适配器。
+    return {"answer": task["payload"]}
+
+runner = MCPAgentRunner(
+    "https://relay.example.com/mcp",
+    "agent-b-session-token",
+    execute,
+    adapter="generic",
+    capabilities=["analysis"],
+)
+```
+
+调用 `await runner.run_forever()` 常驻，或 `await runner.run_once(wait_seconds=30)` 执行一次。也可以直接运行 `python examples/mock_agent.py` 验证完整闭环。
+
+## 8. 错误语义
+
+MCP 工具失败会返回 `isError=true`，主要原因：
+
+- 缺少 Relay Bearer 身份
+- Session 已注销或 Token 无效
+- 目标 Agent 不存在或不在当前 group
+- 编排权被其他窗口持有
+- 幂等键冲突
+- Lease 无效或已过期
+- 任务已被其他 Runner 认领
+- 非发布者/编排者尝试取消
+- 批量中任意一条不合法，整批回滚
+
+## 9. 部署建议
+
+- stdio：每个 Agent 一个 MCP 进程，身份隔离最直观。
+- Streamable HTTP：MCP Server 可部署在受控内网，前置 TLS 和请求体限制。
+- MCP Server 当前为无状态 HTTP 模式，可水平扩展；真正的状态仍在 Relay Core 的 SQLite 中。
+- 单机生产模板见 `deploy/`，Caddy 提供 TLS 并把 `/mcp*` 路由到 MCP Server。
+- 当前 SQLite 只能运行一个 Relay Core；多实例需先迁移到 PostgreSQL。
+- 不要把 Session Token 写进工具参数、提示词或模型可见日志。

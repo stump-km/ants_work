@@ -1,0 +1,16 @@
+{
+  "single_ops_per_second_median": 1494.744619915741,
+  "single_end_to_end_messages_per_second": 498.2482066385803,
+  "batch_end_to_end_messages_per_second_median": 25398.285887104397,
+  "batch_vs_single_speedup": 50.975167694939294,
+  "single_runs": [
+    1270.275104411947,
+    1494.744619915741,
+    1523.1526849334991
+  ],
+  "batch_runs": [
+    28608.582373863228,
+    25398.285887104397,
+    21873.9465576668
+  ]
+}

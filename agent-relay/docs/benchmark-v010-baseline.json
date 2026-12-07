@@ -1,0 +1,24 @@
+{
+  "runs": [
+    {
+      "sequential_ops_s": 558.8567086803788,
+      "concurrent_send_s": 242.8878472178068,
+      "concurrent_drain_s": 55.918539316111584
+    },
+    {
+      "sequential_ops_s": 564.1535676027413,
+      "concurrent_send_s": 241.2268114405383,
+      "concurrent_drain_s": 55.73466567444081
+    },
+    {
+      "sequential_ops_s": 516.4743694571783,
+      "concurrent_send_s": 239.88028726289502,
+      "concurrent_drain_s": 58.95996690816994
+    }
+  ],
+  "median": {
+    "sequential_ops_s": 558.8567086803788,
+    "concurrent_send_s": 241.2268114405383,
+    "concurrent_drain_s": 55.918539316111584
+  }
+}

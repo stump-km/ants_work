@@ -1,0 +1,50 @@
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["serve", "--host", "0.0.0.0", "--port", "8787", "--db", "/app/data/relay.db"]
+    environment:
+      AGENT_RELAY_ADMIN_TOKEN: ${AGENT_RELAY_ADMIN_TOKEN:?set AGENT_RELAY_ADMIN_TOKEN}
+      AGENT_RELAY_DB: /app/data/relay.db
+    volumes:
+      - relay-data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  mcp:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["mcp", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8788", "--base-url", "http://relay:8787"]
+    environment:
+      AGENT_RELAY_URL: http://relay:8787
+    depends_on:
+      relay:
+        condition: service_healthy
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      RELAY_SITE: ${RELAY_SITE:-https://relay.example.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - mcp
+      - relay
+    restart: unless-stopped
+
+volumes:
+  relay-data:
+  caddy-data:
+  caddy-config:

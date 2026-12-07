@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "agent-relay": {
+      "command": "agent-relay",
+      "args": [
+        "mcp",
+        "--transport",
+        "stdio",
+        "--base-url",
+        "http://127.0.0.1:8787"
+      ],
+      "env": {
+        "AGENT_RELAY_SESSION_TOKEN": "replace-with-agent-a-session-token"
+      }
+    }
+  }
+}
