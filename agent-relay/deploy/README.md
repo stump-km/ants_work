@@ -14,7 +14,7 @@ Run as root:
 
 ```bash
 apt update
-apt install -y python3 python3-venv python3-pip curl ca-certificates
+apt install -y git sqlite3 openssl python3 python3-venv python3-pip curl ca-certificates
 useradd --system --home /opt/agent-relay --shell /usr/sbin/nologin agentrelay
 mkdir -p /opt/agent-relay /var/lib/agent-relay /etc/agent-relay
 chown -R agentrelay:agentrelay /opt/agent-relay /var/lib/agent-relay
