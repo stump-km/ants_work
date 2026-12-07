@@ -10,44 +10,18 @@ Agent Relay is an independent messaging service. It does not deploy or depend on
 
 Requirements: Ubuntu 24.04+/Debian 12+, Python 3.11+, systemd, and a reverse proxy with TLS (Caddy is documented below). Point a DNS name to the VPS and allow inbound TCP 80/443.
 
-Run as root:
+Clone the repository and run the included installer as root:
 
 ```bash
 apt update
-apt install -y git sqlite3 openssl python3 python3-venv python3-pip curl ca-certificates
-useradd --system --home /opt/agent-relay --shell /usr/sbin/nologin agentrelay
-mkdir -p /opt/agent-relay /var/lib/agent-relay /etc/agent-relay
-chown -R agentrelay:agentrelay /opt/agent-relay /var/lib/agent-relay
-```
-
-Clone and install:
-
-```bash
+apt install -y git
 git clone https://github.com/stump-km/ants_work.git /tmp/ants_work
-cp -a /tmp/ants_work/agent-relay/. /opt/agent-relay/
-python3 -m venv /opt/agent-relay/.venv
-/opt/agent-relay/.venv/bin/pip install --upgrade pip
-/opt/agent-relay/.venv/bin/pip install /opt/agent-relay
+sudo bash /tmp/ants_work/agent-relay/deploy/install-native.sh
 ```
 
-Create the environment file. Generate a random Admin Token and keep this file private:
+The installer checks Python 3.11+, installs runtime dependencies, creates the unprivileged `agentrelay` account, installs the package into `/opt/agent-relay/.venv`, creates a random Admin Token if no environment file exists, installs both systemd units, enables them at boot, and checks the Core health endpoint. It does not overwrite an existing Admin Token.
 
-```bash
-printf 'AGENT_RELAY_ADMIN_TOKEN=%s\nAGENT_RELAY_DB=/var/lib/agent-relay/relay.db\nAGENT_RELAY_URL=http://127.0.0.1:8787\n' "$(openssl rand -hex 32)" > /etc/agent-relay/relay.env
-chmod 600 /etc/agent-relay/relay.env
-chown root:agentrelay /etc/agent-relay/relay.env
-```
-
-Install the included service units:
-
-```bash
-cp /opt/agent-relay/deploy/systemd/agent-relay.service /etc/systemd/system/
-cp /opt/agent-relay/deploy/systemd/agent-relay-mcp.service /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now agent-relay agent-relay-mcp
-systemctl status agent-relay agent-relay-mcp --no-pager
-curl -fsS http://127.0.0.1:8787/health
-```
+The Admin Token is stored in `/etc/agent-relay/relay.env` with root-only permissions. Back it up securely. The database is stored in `/var/lib/agent-relay/relay.db`.
 
 Install Caddy on the host, copy `deploy/Caddyfile.host.example` to `/etc/caddy/Caddyfile`, replace `relay.example.com` with your real domain, then validate and reload Caddy (`caddy validate --config /etc/caddy/Caddyfile` and `systemctl reload caddy`). Ensure Caddy is installed and running. The reverse proxy must route `/mcp*` to `127.0.0.1:8788` and all other paths (including OAuth discovery) to `127.0.0.1:8787`. Only ports 80/443 should be public.
 
