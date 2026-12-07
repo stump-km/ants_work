@@ -556,7 +556,6 @@ subject was created). Nothing is stored in the browser.</p>
         store: Store = app.state.store
         with store.write() as conn:
             authenticate(conn, authorization, session_id)
-            conn.execute("DELETE FROM orchestration_grants WHERE session_id = ?", (session_id,))
             conn.execute("UPDATE sessions SET revoked_at = ? WHERE session_id = ?", (now_ms(), session_id))
         return {"revoked": True, "session_id": session_id}
 
