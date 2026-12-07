@@ -49,7 +49,7 @@ systemctl status agent-relay agent-relay-mcp --no-pager
 curl -fsS http://127.0.0.1:8787/health
 ```
 
-Configure Caddy on the host using `deploy/Caddyfile`. Replace `relay.example.com` with your real domain and ensure Caddy is installed and running. The reverse proxy must route `/mcp*` to `127.0.0.1:8788` and all other paths (including OAuth discovery) to `127.0.0.1:8787`. Only ports 80/443 should be public.
+Install Caddy on the host, copy `deploy/Caddyfile.host.example` to `/etc/caddy/Caddyfile`, replace `relay.example.com` with your real domain, then validate and reload Caddy (`caddy validate --config /etc/caddy/Caddyfile` and `systemctl reload caddy`). Ensure Caddy is installed and running. The reverse proxy must route `/mcp*` to `127.0.0.1:8788` and all other paths (including OAuth discovery) to `127.0.0.1:8787`. Only ports 80/443 should be public.
 
 Logs and service control:
 
