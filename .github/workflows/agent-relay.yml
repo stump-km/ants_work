@@ -1,0 +1,29 @@
+name: Agent Relay tests
+
+on:
+  push:
+    paths:
+      - "agent-relay/**"
+      - ".github/workflows/agent-relay.yml"
+  pull_request:
+    paths:
+      - "agent-relay/**"
+      - ".github/workflows/agent-relay.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agent-relay
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: agent-relay/pyproject.toml
+      - name: Install package and test dependencies
+        run: python -m pip install -e ".[test]"
+      - name: Run test suite
+        run: python -m pytest
