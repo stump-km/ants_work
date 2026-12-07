@@ -7,7 +7,6 @@ Requires=agent-relay.service
 Type=simple
 User=agentrelay
 Group=agentrelay
-EnvironmentFile=/etc/agent-relay/relay.env
 Environment=AGENT_RELAY_URL=http://127.0.0.1:8787
 WorkingDirectory=/opt/agent-relay
 ExecStart=/opt/agent-relay/.venv/bin/agent-relay mcp --transport streamable-http --host 127.0.0.1 --port 8788 --base-url http://127.0.0.1:8787
