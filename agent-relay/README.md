@@ -24,7 +24,7 @@ Relay 不选择模型、不调用 LLM、不决定谁执行，也不要求部署�
 - `reply_to` 关联请求与回复；回复仍然是一条普通消息。
 - ACK 处理确认；幂等键用于发送端网络重试去重。
 - MCP Streamable HTTP / stdio 接入，以及 REST API。
-- SQLite 单机持久化；适用于轻量 VPS 部署。
+- SQLite 单机持久化；支持原生 systemd 部署，无需 Docker，也提供可选 Docker Compose 配置。
 
 ## 快速启动
 
