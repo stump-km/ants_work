@@ -60,7 +60,7 @@ class RequestGuard:
 
 
 def session_public(row: sqlite3.Row) -> dict[str, Any]:
-    return {key: row[key] for key in ("session_id", "subject_id", "agent_id", "group_id", "role", "created_at")}
+    return {key: row[key] for key in ("session_id", "subject_id", "agent_id", "group_id", "created_at")}
 
 
 def message_public(row: sqlite3.Row) -> dict[str, Any]:
@@ -265,8 +265,8 @@ subject was created). Nothing is stored in the browser.</p>
         session_id, token = "win_" + uuid.uuid4().hex, new_token()
         conn.execute(
             """INSERT INTO sessions
-               (session_id, subject_id, agent_id, group_id, role, token_hash, created_at)
-               VALUES (?, ?, ?, ?, 'participant', ?, ?)""",
+               (session_id, subject_id, agent_id, group_id, token_hash, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
             (session_id, subject["subject_id"], subject["subject_id"],
              subject["group_id"], token_hash(token), now_ms()),
         )
