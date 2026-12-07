@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-relay"
-version = "0.4.0"
+version = "1.0.0"
 description = "Lightweight MCP and REST message relay for independent agents"
 readme = "README.md"
 requires-python = ">=3.11"
