@@ -23,6 +23,14 @@ The installer checks Python 3.11+, installs runtime dependencies, creates the un
 
 The Admin Token is stored in `/etc/agent-relay/relay.env` with root-only permissions. Back it up securely. The database is stored in `/var/lib/agent-relay/relay.db`.
 
+For later application updates, refresh the checkout and rerun the installer. It preserves the existing Admin Token and database, reinstalls the package, and restarts both services:
+
+```bash
+git -C /tmp/ants_work pull --ff-only
+sudo bash /tmp/ants_work/agent-relay/deploy/install-native.sh
+```
+
+
 Install Caddy on the host, copy `deploy/Caddyfile.host.example` to `/etc/caddy/Caddyfile`, replace `relay.example.com` with your real domain, then validate and reload Caddy (`caddy validate --config /etc/caddy/Caddyfile` and `systemctl reload caddy`). Ensure Caddy is installed and running. The reverse proxy must route `/mcp*` to `127.0.0.1:8788` and all other paths (including OAuth discovery) to `127.0.0.1:8787`. Only ports 80/443 should be public.
 
 Logs and service control:
