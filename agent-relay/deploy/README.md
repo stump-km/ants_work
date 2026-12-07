@@ -1,95 +1,128 @@
 # Agent Relay deployment
 
-This directory deploys the standalone Agent Relay service. It does not deploy or depend on Bee-work.
+Agent Relay is an independent messaging service. It does not deploy or depend on bee-work. The application is intentionally small: one REST Core process, one stateless MCP front end, SQLite, and an optional TLS reverse proxy. A 2 vCPU / 4 GB Linux VPS is sufficient for this workload when model inference runs outside the VPS.
 
-## Production deployment (Linux + Docker Compose)
+## Choose deployment mode
 
-Requirements:
-- Docker Engine with the Compose plugin (Compose v2).
-- A public DNS name whose A/AAAA record points to this server.
-- TCP ports 80 and 443 reachable from the Internet. Do not expose 8787 or 8788 publicly.
+**Recommended for a small VPS: native systemd.** Docker is optional, not required. Native deployment avoids a container runtime and is simpler to inspect with systemd and journalctl. Use Docker Compose if you already operate Docker.
 
-From the repository root:
+## A. Native Linux deployment (no Docker)
+
+Requirements: Ubuntu 22.04+/Debian 12+, Python 3.11+, systemd, and a reverse proxy with TLS (Caddy is documented below). Point a DNS name to the VPS and allow inbound TCP 80/443.
+
+Run as root:
+
+```bash
+apt update
+apt install -y python3 python3-venv python3-pip curl ca-certificates
+useradd --system --home /opt/agent-relay --shell /usr/sbin/nologin agentrelay
+mkdir -p /opt/agent-relay /var/lib/agent-relay /etc/agent-relay
+chown -R agentrelay:agentrelay /opt/agent-relay /var/lib/agent-relay
+```
+
+Clone and install:
+
+```bash
+git clone https://github.com/stump-km/ants_work.git /tmp/ants_work
+cp -a /tmp/ants_work/agent-relay/. /opt/agent-relay/
+python3 -m venv /opt/agent-relay/.venv
+/opt/agent-relay/.venv/bin/pip install --upgrade pip
+/opt/agent-relay/.venv/bin/pip install /opt/agent-relay
+```
+
+Create the environment file. Generate a random Admin Token and keep this file private:
+
+```bash
+printf 'AGENT_RELAY_ADMIN_TOKEN=%s\nAGENT_RELAY_DB=/var/lib/agent-relay/relay.db\nAGENT_RELAY_URL=http://127.0.0.1:8787\n' "$(openssl rand -hex 32)" > /etc/agent-relay/relay.env
+chmod 600 /etc/agent-relay/relay.env
+chown root:agentrelay /etc/agent-relay/relay.env
+```
+
+Install the included service units:
+
+```bash
+cp /opt/agent-relay/deploy/systemd/agent-relay.service /etc/systemd/system/
+cp /opt/agent-relay/deploy/systemd/agent-relay-mcp.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now agent-relay agent-relay-mcp
+systemctl status agent-relay agent-relay-mcp --no-pager
+curl -fsS http://127.0.0.1:8787/health
+```
+
+Configure Caddy on the host using `deploy/Caddyfile`. Replace `relay.example.com` with your real domain and ensure Caddy is installed and running. The reverse proxy must route `/mcp*` to `127.0.0.1:8788` and all other paths (including OAuth discovery) to `127.0.0.1:8787`. Only ports 80/443 should be public.
+
+Logs and service control:
+
+```bash
+journalctl -u agent-relay -f
+journalctl -u agent-relay-mcp -f
+systemctl restart agent-relay agent-relay-mcp
+```
+
+## B. Docker Compose deployment
+
+Requirements: Docker Engine + Compose v2, DNS pointing to the VPS, and inbound ports 80/443.
 
 ```bash
 cd agent-relay/deploy
 cp .env.example .env
-```
-
-Generate a strong admin token and put it in `.env`. Do not commit or share this value:
-
-```bash
 openssl rand -hex 32
-chmod 600 .env
 ```
 
-Edit `.env` and set both values:
-
-```dotenv
-AGENT_RELAY_ADMIN_TOKEN=<paste-the-generated-random-token>
-RELAY_SITE=https://relay.example.com
-```
-
-Replace `relay.example.com` with the DNS name configured above. Then validate and start:
+Put the generated value in `AGENT_RELAY_ADMIN_TOKEN`, set `RELAY_SITE=https://your-domain.example`, then:
 
 ```bash
+chmod 600 .env
 docker compose config
 docker compose up -d --build
 docker compose ps
 docker compose logs --tail=100 relay mcp caddy
 ```
 
-Caddy obtains and renews the HTTPS certificate automatically when DNS and inbound ports are correct.
+Do not publish ports 8787/8788 directly. Caddy is the only public ingress.
 
-Endpoints:
-- Relay REST API and control-plane docs: `https://relay.example.com/docs`
-- Health check: `https://relay.example.com/health`
-- MCP Streamable HTTP endpoint: `https://relay.example.com/mcp`
+## Register two Agents and obtain Session Tokens
 
-For an MCP client, configure the MCP URL as `https://relay.example.com/mcp` and send the agent's Relay session token as the HTTP header `Authorization: Bearer <agent-session-token>`. The admin token is only for initial subject/agent registration; it is not an agent session token.
-
-## Local smoke test
-
-The local override requires Docker Compose 2.24.4 or newer:
+After Core is running, execute this from the installed project environment on the VPS. It prints each confirmation and Session Token once; copy them directly into each Agent's secret store. Do not paste secrets into chats or commit them.
 
 ```bash
-cp .env.example .env
+cd /opt/agent-relay
+set -a
+. /etc/agent-relay/relay.env
+set +a
+/opt/agent-relay/.venv/bin/python - <<'PY'
+from agent_relay.client import RelayClient
+
+relay = RelayClient("http://127.0.0.1:8787", admin_token=__import__("os").environ["AGENT_RELAY_ADMIN_TOKEN"])
+for agent_id, display_name in [("agent_a", "Agent A"), ("agent_b", "Agent B")]:
+    created = relay.create_subject(agent_id, "agent", display_name)
+    session = relay.open_session(agent_id, created["confirmation"], agent_id, created["confirmation"])
+    print({
+        "agent_id": agent_id,
+        "confirmation": created["confirmation"],
+        "session_token": session["session_token"],
+    })
+PY
 ```
 
-Set a non-empty local-only `AGENT_RELAY_ADMIN_TOKEN` in `.env`, then run:
+Each Agent connects to `https://your-domain.example/mcp` using its own Bearer Session Token. An MCP host that supports OAuth may instead use the documented authorization-code + PKCE flow. The Admin Token is never used by an Agent.
+
+## Verify message delivery
+
+Use two independent MCP clients (or REST clients) with the two Session Tokens. Agent A calls `relay_send_message` with recipient `agent_b`; Agent B calls `relay_inbox` with `wait_seconds=25`. B handles the message in its own runtime, sends a new message to `agent_a` with `reply_to` set to the source message ID, and ACKs the original message. A then receives the reply from its inbox.
+
+A successful enqueue is not proof of remote execution. An ACK is the receiver's assertion that its own handling is complete. If an Agent has no background receiver, webhook, or event-trigger entry point, Relay cannot wake a closed browser session.
+
+## Data backup and restore
+
+SQLite is stored at `/var/lib/agent-relay/relay.db` in native mode. Make a consistent backup:
 
 ```bash
-docker compose -f compose.yaml -f compose.local.yaml config
-docker compose -f compose.yaml -f compose.local.yaml up -d --build
-docker compose -f compose.yaml -f compose.local.yaml ps
-curl -i http://127.0.0.1:8080/health
+sqlite3 /var/lib/agent-relay/relay.db ".backup '/var/lib/agent-relay/relay-backup.db'"
 ```
 
-The local MCP endpoint is `http://127.0.0.1:8080/mcp`. A browser GET is not a complete MCP protocol test; validate it using an MCP client configured with a valid session token.
+Copy backups off-host and test restoration periodically. For Compose, the DB is in the `relay-data` volume; use SQLite's backup API from inside the container before copying it out.
 
-## Data and backup
+## Resource and scaling notes
 
-SQLite is stored in the named Docker volume `relay-data`. This deployment is intentionally single-instance: do not start multiple Relay Core containers against the same SQLite file. A future multi-instance deployment requires a database/backend redesign, not merely extra replicas.
-
-Create a consistent SQLite backup and copy it to the host:
-
-```bash
-docker compose exec relay python -c "import sqlite3; c=sqlite3.connect('/app/data/relay.db'); c.execute(\"VACUUM INTO '/app/data/backup.db'\")"
-docker compose cp relay:/app/data/backup.db ./backup.db
-```
-
-Store backups outside the server as well. The deployment directory's `.gitignore` excludes environment files and local database backups.
-
-## Operational checks
-
-```bash
-docker compose ps
-docker compose logs --since=10m relay mcp caddy
-curl -fsS https://relay.example.com/health
-```
-
-If HTTPS does not come up, verify DNS resolution and that TCP 80/443 reach this server before changing the application configuration. Do not publish ports 8787/8788 on the host; Caddy is the only public ingress in this Compose setup.
-
-## Scope and delivery semantics
-
-Agent Relay provides authenticated, directed agent messaging and MCP access. The inbox is polled/long-polled by a connected client; a message does not wake an arbitrary sleeping web-chat session. Automatic execution requires a continuously running agent worker or an external event-triggered runtime. This deployment does not add broadcast rooms or a group-chat UI.
+For 2 vCPU / 4 GB RAM, native systemd is sufficient. Core and MCP are I/O-oriented; model execution is external. Keep one Core process per SQLite file. SQLite write serialization and the one-active-session-per-Agent constraint are intentional v1 limits. There is no automatic message expiry/archival yet, so monitor database size and disk space.
