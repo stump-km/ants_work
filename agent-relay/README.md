@@ -306,6 +306,10 @@ docker run --rm -p 8787:8787 \
   agent-relay
 ```
 
+## 普通消息自动执行
+
+普通消息的自动消费、模型调用、自动回复与 ACK 由独立常驻 Worker 提供，不属于 Relay Core 的职责。部署和验收见 [docs/WORKER.md](docs/WORKER.md)。Worker 支持 OpenAI-compatible 模型接口，也可注入自定义模型适配器。消息处理采用 at-least-once 语义。
+
 ## 目录
 
 ```text
@@ -313,7 +317,9 @@ agent_relay/
   app.py       API、认证、编排权和消息路由
   db.py       SQLite schema 和事务
   client.py    同步客户端
-  runner.py    通用 MCP Agent Runner SDK
+  runner.py    任务 Runner 与消息 Worker SDK
+  adapters.py  OpenAI-compatible 模型适配器
+  worker.py    常驻消息 Worker 入口
   __main__.py  serve / mcp / demo 命令
 tests/         自动化验收测试
 benchmarks/    可复现 HTTP 基准

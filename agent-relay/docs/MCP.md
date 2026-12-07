@@ -253,7 +253,29 @@ runner = MCPAgentRunner(
 
 调用 `await runner.run_forever()` 常驻，或 `await runner.run_once(wait_seconds=30)` 执行一次。也可以直接运行 `python examples/mock_agent.py` 验证完整闭环。
 
-## 8. 错误语义
+## 8. 普通消息自动执行
+
+`MCPAgentRunner` 只消费带租约的 Task；普通异步消息需要使用 `MCPMessageRunner`。后者长轮询收件箱，收到消息后调用模型适配器，自动向原发送者发送 `message.reply`，随后 ACK 原消息。常驻进程入口和 Linux systemd 部署见 [WORKER.md](WORKER.md)。
+
+示例：
+
+```python
+from agent_relay.adapters import OpenAICompatibleMessageAdapter
+from agent_relay.runner import MCPMessageRunner
+
+runner = MCPMessageRunner(
+    "https://relay.example.com/mcp",
+    "agent-b-session-token",
+    OpenAICompatibleMessageAdapter(),
+    adapter="gemini",
+    capabilities=["message-execution", "auto-reply"],
+)
+await runner.run_forever()
+```
+
+Worker 必须常驻运行。Relay 收到消息会使长轮询立即返回，但不会启动已退出的 Worker，也不会唤醒没有外部执行入口的模型网页会话。消息处理为 at-least-once；模型调用可能因 Worker 在 ACK 前崩溃而重试。
+
+## 9. 错误语义
 
 MCP 工具失败会返回 `isError=true`，主要原因：
 
@@ -267,7 +289,7 @@ MCP 工具失败会返回 `isError=true`，主要原因：
 - 非发布者/编排者尝试取消
 - 批量中任意一条不合法，整批回滚
 
-## 9. 部署建议
+## 10. 部署建议
 
 - stdio：每个 Agent 一个 MCP 进程，身份隔离最直观。
 - Streamable HTTP：MCP Server 可部署在受控内网，前置 TLS 和请求体限制。
@@ -276,7 +298,7 @@ MCP 工具失败会返回 `isError=true`，主要原因：
 - 当前 SQLite 只能运行一个 Relay Core；多实例需先迁移到 PostgreSQL。
 - 不要把 Session Token 写进工具参数、提示词或模型可见日志。
 
-## 10. OAuth 2.0（给只能填 URL 的客户端）
+## 11. OAuth 2.0（给只能填 URL 的客户端）
 
 Relay Core 内置 OAuth 2.0 授权服务器（RFC 6749 / 7636 / 7591 / 8414 / 9728），
 PKCE S256 必填，v1 只发访问令牌（不发 refresh token；令牌即 Relay 会话令牌，
