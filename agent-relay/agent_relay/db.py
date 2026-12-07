@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     subject_id TEXT NOT NULL REFERENCES subjects(subject_id),
     agent_id TEXT,
     group_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'participant' CHECK (role = 'participant'),
     token_hash TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
     revoked_at INTEGER
