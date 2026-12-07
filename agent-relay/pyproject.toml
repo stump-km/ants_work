@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-relay"
 version = "0.4.0"
-description = "Cloud-ready MCP gateway for agent messaging and leased task execution"
+description = "Lightweight MCP and REST message relay for independent agents"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -20,7 +20,6 @@ test = ["pytest>=8,<10", "httpx>=0.27,<1"]
 
 [project.scripts]
 agent-relay = "agent_relay.__main__:main"
-agent-relay-worker = "agent_relay.worker:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_relay*"]
