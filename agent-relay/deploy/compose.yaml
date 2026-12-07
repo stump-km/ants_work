@@ -10,11 +10,16 @@ services:
     volumes:
       - relay-data:/app/data
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=2)"]
       interval: 10s
       timeout: 3s
       retries: 5
+      start_period: 10s
 
   mcp:
     build:
@@ -27,6 +32,10 @@ services:
       relay:
         condition: service_healthy
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   caddy:
     image: caddy:2-alpine
