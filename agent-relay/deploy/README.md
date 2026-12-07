@@ -8,7 +8,7 @@ Agent Relay is an independent messaging service. It does not deploy or depend on
 
 ## A. Native Linux deployment (no Docker)
 
-Requirements: Ubuntu 22.04+/Debian 12+, Python 3.11+, systemd, and a reverse proxy with TLS (Caddy is documented below). Point a DNS name to the VPS and allow inbound TCP 80/443.
+Requirements: Ubuntu 24.04+/Debian 12+, Python 3.11+, systemd, and a reverse proxy with TLS (Caddy is documented below). Point a DNS name to the VPS and allow inbound TCP 80/443.
 
 Run as root:
 
@@ -83,7 +83,7 @@ Do not publish ports 8787/8788 directly. Caddy is the only public ingress.
 
 ## Register two Agents and obtain Session Tokens
 
-After Core is running, execute this from the installed project environment on the VPS. It prints each confirmation and Session Token once; copy them directly into each Agent's secret store. Do not paste secrets into chats or commit them.
+After Core is running, execute the following on the VPS. For native systemd, run it from the installed virtual environment. For Compose, run the same Python body with `docker compose exec -T relay python -` from the `deploy` directory. It prints each confirmation and Session Token once; copy them directly into each Agent's secret store. Do not paste secrets into chats or commit them.
 
 ```bash
 cd /opt/agent-relay
