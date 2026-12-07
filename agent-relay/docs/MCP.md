@@ -112,7 +112,13 @@ URL: http://127.0.0.1:8788/mcp
 Header: Authorization: Bearer <该 Agent 的 Relay Session Token>
 ```
 
-不同 MCP Host 的配置界面不同，但都需要支持自定义 HTTP Header。没有 Header 的连接可以完成 MCP 初始化，但调用工具时会返回身份错误。
+不同 MCP Host 的配置界面不同，但都需要支持自定义 HTTP Header。没有有效身份的
+连接会在 MCP 初始化时收到 HTTP 401 和 `WWW-Authenticate` 头（指向
+`/.well-known/oauth-protected-resource`），以便支持 OAuth 的客户端启动授权流程。
+
+只填 URL、不支持自定义 Header 的客户端（如 Gemini、ChatGPT 应用）请走第 10 节
+的 OAuth 2.0 授权码流程；也可以用 `?token=<session_token>` 拼在 MCP URL 后面
+（见第 4.1 节），但令牌会进 URL，优先用 OAuth。
 
 ## 5. 可用工具
 
@@ -269,3 +275,32 @@ MCP 工具失败会返回 `isError=true`，主要原因：
 - 单机生产模板见 `deploy/`，Caddy 提供 TLS 并把 `/mcp*` 路由到 MCP Server。
 - 当前 SQLite 只能运行一个 Relay Core；多实例需先迁移到 PostgreSQL。
 - 不要把 Session Token 写进工具参数、提示词或模型可见日志。
+
+## 10. OAuth 2.0（给只能填 URL 的客户端）
+
+Relay Core 内置 OAuth 2.0 授权服务器（RFC 6749 / 7636 / 7591 / 8414 / 9728），
+PKCE S256 必填，v1 只发访问令牌（不发 refresh token；令牌即 Relay 会话令牌，
+有效直到会话被撤销）。任何标准 MCP 客户端（ChatGPT、Gemini、Claude）都可以用
+同一套流程接入，不需要给每个客户端单独开代理路径。
+
+发现文档（公开地址）：
+
+```text
+GET /.well-known/oauth-authorization-server
+GET /.well-known/oauth-protected-resource
+```
+
+流程：
+
+1. 客户端动态注册：`POST /oauth/register`，body `{"redirect_uris": [...]}`，
+   返回 `client_id`（公开客户端，无 client_secret）。
+2. 客户端打开 `GET /oauth/authorize?response_type=code&client_id=...&redirect_uri=...&state=...&code_challenge=...&code_challenge_method=S256`，
+   用户在页面上输入 subject_id 和 confirmation（建主体时只显示一次的口令），
+   服务器 302 跳回 `redirect_uri?code=...&state=...`（授权码一次有效，10 分钟过期）。
+3. 客户端 `POST /oauth/token`（`grant_type=authorization_code`，带 code、
+   redirect_uri、client_id、code_verifier），返回
+   `{"access_token": "<relay session token>", "token_type": "Bearer", "scope": "relay"}`。
+4. 客户端用 `Authorization: Bearer <access_token>` 连 `/mcp`。
+
+`scope`、`resource` 参数会被接受但忽略。未授权的 `/mcp` 请求返回 HTTP 401
+和 `WWW-Authenticate: Bearer ..., resource_metadata="<origin>/.well-known/oauth-protected-resource"`。

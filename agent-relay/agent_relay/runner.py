@@ -62,7 +62,7 @@ class MCPAgentRunner:
 
     async def run_once(self, wait_seconds: int = 30) -> dict[str, Any] | None:
         async with (
-            httpx.AsyncClient(headers={"Authorization": f"Bearer {self.session_token}"}, timeout=60) as http_client,
+            httpx.AsyncClient(headers={"Authorization": f"Bearer {self.session_token}"}, timeout=60, trust_env=False) as http_client,
             streamable_http_client(self.mcp_url, http_client=http_client) as (read, write, _),
             ClientSession(read, write) as session,
         ):

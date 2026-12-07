@@ -1,17 +1,109 @@
 """MCP front end for Agent Relay.
 
-Identity comes from AGENT_RELAY_SESSION_TOKEN (stdio) or the HTTP Authorization
-header (Streamable HTTP). Tokens are never exposed as model-visible tool args.
+Identity comes from AGENT_RELAY_SESSION_TOKEN (stdio), the HTTP Authorization
+header (Streamable HTTP), or the `?token=<session_token>` query parameter.
+The query parameter exists for URL-only clients (e.g. the Gemini app) that
+cannot set a custom header: they connect to /mcp?token=<session_token>.
+Tokens are never exposed as model-visible tool args.
+
+For the Streamable HTTP transport, use create_mcp_http_app(): it wraps the
+FastMCP app in _RequireRelayIdentity, which answers 401 with a
+WWW-Authenticate header pointing at the OAuth protected-resource metadata
+when a request carries no valid relay session token (Bearer header or
+?token=). That is what makes standards-compliant MCP clients (ChatGPT,
+Gemini, Claude) start their OAuth flow instead of connecting anonymously.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 from typing import Any
+from urllib.parse import parse_qs
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 from .client import RelayClient, RelayError
+from .security import public_origin
+
+
+class _RequireRelayIdentity:
+    """Pure ASGI guard for the Streamable HTTP endpoint.
+
+    Lets a request through when the MCP server is bound to one identity via
+    AGENT_RELAY_SESSION_TOKEN, or when the request carries a valid relay
+    session token (Authorization: Bearer, or ?token= / ?access_token=).
+    Anything else gets HTTP 401 with a WWW-Authenticate header pointing at
+    the OAuth protected-resource metadata, so OAuth-capable MCP clients
+    start their authorization flow instead of connecting anonymously.
+    """
+
+    def __init__(self, app, base_url: str, session_token: str | None = None):
+        self.app = app
+        self.base_url = base_url
+        self.session_token = session_token
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if not scope.get("path", "").startswith("/mcp"):
+            return await self.app(scope, receive, send)
+        if self.session_token:
+            return await self.app(scope, receive, send)
+        headers = {
+            key.decode("latin-1").lower(): value.decode("latin-1")
+            for key, value in scope.get("headers", [])
+        }
+        token = None
+        authorization = headers.get("authorization")
+        if authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        if not token:
+            query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
+            token = (query.get("token") or query.get("access_token") or [None])[0]
+        if token and len(token) <= 512 and await self._valid(token):
+            return await self.app(scope, receive, send)
+        origin = public_origin(headers, scope.get("scheme", "https"))
+        metadata_url = origin + "/.well-known/oauth-protected-resource"
+        body = json.dumps(
+            {"error": "invalid_token", "error_description": "Authentication required"}
+        ).encode()
+        www_authenticate = (
+            'Bearer realm="Agent Relay", error="invalid_token", '
+            f'error_description="Authentication required", resource_metadata="{metadata_url}"'
+        )
+        await send({
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+                (b"www-authenticate", www_authenticate.encode()),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+    async def _valid(self, token: str) -> bool:
+        try:
+            await asyncio.to_thread(RelayClient(self.base_url).me, token)
+        except Exception:
+            return False
+        return True
+
+
+def create_mcp_http_app(
+    base_url: str | None = None,
+    session_token: str | None = None,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8788,
+):
+    """Starlette app for the Streamable HTTP transport, guarded by _RequireRelayIdentity."""
+    resolved_base_url = (base_url or os.getenv("AGENT_RELAY_URL", "http://127.0.0.1:8787")).rstrip("/")
+    resolved_token = session_token or os.getenv("AGENT_RELAY_SESSION_TOKEN")
+    server = create_mcp_server(base_url, session_token, host=host, port=port)
+    return _RequireRelayIdentity(server.streamable_http_app(), resolved_base_url, resolved_token)
 
 
 def create_mcp_server(
@@ -44,10 +136,20 @@ def create_mcp_server(
             return session_token
         request = ctx.request_context.request
         authorization = request.headers.get("authorization") if request else None
-        if not authorization or not authorization.startswith("Bearer "):
-            raise ToolError("Missing Relay identity. Configure AGENT_RELAY_SESSION_TOKEN or a Bearer header.")
-        token = authorization[7:]
-        if not token or len(token) > 512:
+        token = None
+        if authorization and authorization.startswith("Bearer "):
+            token = authorization[7:]
+        if not token and request is not None:
+            # Generic fallback for URL-only clients that cannot set a header:
+            # /mcp?token=<session_token> (or ?access_token=...).
+            token = request.query_params.get("token") or request.query_params.get("access_token")
+        if not token:
+            raise ToolError(
+                "Missing Relay identity. Configure AGENT_RELAY_SESSION_TOKEN, "
+                "a Bearer header, or ?token=<session_token> in the MCP URL. "
+                "OAuth clients authenticate via the relay's /oauth/authorize flow."
+            )
+        if len(token) > 512:
             raise ToolError("Invalid Relay identity")
         return token
 

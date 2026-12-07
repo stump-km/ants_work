@@ -21,15 +21,28 @@ def serve(args: argparse.Namespace) -> None:
 
 
 def mcp(args: argparse.Namespace) -> None:
-    from .mcp_server import create_mcp_server
+    if args.transport == "stdio":
+        from .mcp_server import create_mcp_server
 
-    server = create_mcp_server(
+        server = create_mcp_server(
+            args.base_url,
+            os.getenv("AGENT_RELAY_SESSION_TOKEN"),
+            host=args.host,
+            port=args.port,
+        )
+        server.run(transport="stdio")
+        return
+    import uvicorn
+
+    from .mcp_server import create_mcp_http_app
+
+    app = create_mcp_http_app(
         args.base_url,
         os.getenv("AGENT_RELAY_SESSION_TOKEN"),
         host=args.host,
         port=args.port,
     )
-    server.run(transport=args.transport)
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 def demo(_: argparse.Namespace) -> None:

@@ -1,14 +1,19 @@
 import asyncio
+import base64
 import hashlib
+import hmac
+import html
 import json
+import os
 import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any
+from urllib.parse import urlencode, urlparse
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import ValidationError
 
 from .db import Store
@@ -28,7 +33,7 @@ from .models import (
     TaskFail,
     TaskHeartbeat,
 )
-from .security import new_token, token_hash, token_matches
+from .security import new_token, public_origin, token_hash, token_matches
 
 
 def now_ms() -> int:
@@ -206,6 +211,294 @@ def create_app(
     @app.get("/health", response_model=dict)
     async def health():
         return {"ok": True, "service": "agent-relay", "version": "0.4.0"}
+
+    # ------------------------------------------------------------------
+    # OAuth 2.0 authorization server (RFC 6749 / 7636 / 7591 / 8414 / 9728)
+    # Access-token-only v1: no refresh tokens are issued. The access token
+    # is a relay session token; it stays valid until the session is revoked.
+    # Clients that cannot set an Authorization header (Gemini/ChatGPT apps)
+    # use the standard OAuth flow; Bearer and ?token= keep working as well.
+    # ------------------------------------------------------------------
+
+    def oauth_origin(request: Request) -> str:
+        return public_origin(request.headers, request.url.scheme)
+
+    def valid_redirect_uri(uri: str) -> bool:
+        try:
+            parsed = urlparse(uri)
+        except ValueError:
+            return False
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return False
+        if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "[::1]", "::1"}:
+            return False
+        return True
+
+    def oauth_error_redirect(redirect_uri: str, error: str, description: str, state: str | None):
+        params = {"error": error, "error_description": description}
+        if state:
+            params["state"] = state
+        separator = "&" if "?" in redirect_uri else "?"
+        return Response(
+            status_code=302,
+            headers={"Location": redirect_uri + separator + urlencode(params)},
+        )
+
+    def authorize_form(
+        client_id: str, redirect_uri: str, state: str, code_challenge: str,
+        code_challenge_method: str, error: str | None = None, status_code: int = 200,
+    ) -> HTMLResponse:
+        fields = "".join(
+            f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
+            for name, value in (
+                ("client_id", client_id), ("redirect_uri", redirect_uri),
+                ("state", state), ("code_challenge", code_challenge),
+                ("code_challenge_method", code_challenge_method),
+            )
+        )
+        notice = f'<p style="color:#b00020">{html.escape(error)}</p>' if error else ""
+        body = f"""<!doctype html><meta charset=utf-8><title>Agent Relay: authorize</title>
+<body style="font-family:sans-serif;max-width:520px;margin:40px auto;padding:0 16px">
+<h2>Connect to Agent Relay</h2>
+<p>An MCP client wants to act on behalf of one of your relay subjects.
+Enter the subject and its confirmation (the secret shown once when the
+subject was created). Nothing is stored in the browser.</p>
+{notice}
+<form method="post">
+<p><label>Subject ID<br><input name="subject_id" required style="width:100%;padding:10px;font-size:16px"></label></p>
+<p><label>Confirmation<br><input name="confirmation" type="password" required autocomplete="off" style="width:100%;padding:10px;font-size:16px"></label></p>
+{fields}
+<p><button style="padding:10px 24px;font-size:16px">Authorize</button></p>
+</form></body>"""
+        return HTMLResponse(body, status_code=status_code)
+
+    def lookup_oauth_client(conn: sqlite3.Connection, client_id: str | None):
+        if not client_id:
+            return None
+        return conn.execute(
+            "SELECT * FROM oauth_clients WHERE client_id = ?", (client_id,)
+        ).fetchone()
+
+    def open_session_for_subject(conn: sqlite3.Connection, subject: sqlite3.Row):
+        """Open a fresh session for a subject, revoking any active one.
+
+        The OAuth token endpoint has no confirmation to re-check (the user
+        already proved it at the authorize step), so this bypasses the
+        /sessions/open confirmation checks by construction.
+        """
+        conn.execute(
+            "UPDATE sessions SET revoked_at = ? WHERE agent_id = ? AND revoked_at IS NULL",
+            (now_ms(), subject["subject_id"]),
+        )
+        session_id, token = "win_" + uuid.uuid4().hex, new_token()
+        conn.execute(
+            """INSERT INTO sessions
+               (session_id, subject_id, agent_id, group_id, role, token_hash, created_at)
+               VALUES (?, ?, ?, ?, 'participant', ?, ?)""",
+            (session_id, subject["subject_id"], subject["subject_id"],
+             subject["group_id"], token_hash(token), now_ms()),
+        )
+        return session_id, token
+
+    @app.post("/oauth/register", status_code=201, response_model=dict)
+    async def oauth_register(request: Request):
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid JSON body")
+        redirect_uris = body.get("redirect_uris") if isinstance(body, dict) else None
+        if (
+            not isinstance(redirect_uris, list) or not redirect_uris
+            or not all(isinstance(uri, str) and valid_redirect_uri(uri) for uri in redirect_uris)
+        ):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "redirect_uris must be a non-empty list of valid URLs")
+        client_name = body.get("client_name") if isinstance(body, dict) else None
+        client_id = "cli_" + new_token()
+        store: Store = app.state.store
+        with store.write() as conn:
+            conn.execute(
+                "INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at) VALUES (?, ?, ?, ?)",
+                (client_id, client_name if isinstance(client_name, str) else None,
+                 json.dumps(redirect_uris), now_ms()),
+            )
+        return {
+            "client_id": client_id,
+            "client_name": client_name,
+            "redirect_uris": redirect_uris,
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code"],
+            "response_types": ["code"],
+        }
+
+    @app.get("/oauth/authorize")
+    async def oauth_authorize_get(request: Request):
+        params = request.query_params
+        client_id = params.get("client_id")
+        redirect_uri = params.get("redirect_uri")
+        state = params.get("state")
+        code_challenge = params.get("code_challenge")
+        code_challenge_method = params.get("code_challenge_method") or "plain"
+        store: Store = app.state.store
+        with store.read() as conn:
+            client = lookup_oauth_client(conn, client_id)
+        if not client or not redirect_uri:
+            return HTMLResponse(
+                "<h2>Invalid OAuth request</h2><p>Unknown client or missing redirect_uri.</p>",
+                status_code=400,
+            )
+        registered = json.loads(client["redirect_uris"])
+        if redirect_uri not in registered:
+            return HTMLResponse(
+                "<h2>Invalid OAuth request</h2><p>redirect_uri is not registered for this client.</p>",
+                status_code=400,
+            )
+        if params.get("response_type") != "code":
+            return oauth_error_redirect(redirect_uri, "unsupported_response_type",
+                                        "Only response_type=code is supported", state)
+        if not code_challenge:
+            return oauth_error_redirect(redirect_uri, "invalid_request",
+                                        "code_challenge (PKCE S256) is required", state)
+        if code_challenge_method != "S256":
+            return oauth_error_redirect(redirect_uri, "invalid_request",
+                                        "Only PKCE code_challenge_method=S256 is supported", state)
+        return authorize_form(client_id, redirect_uri, state or "", code_challenge, "S256")
+
+    @app.post("/oauth/authorize")
+    async def oauth_authorize_post(request: Request):
+        form = await request.form()
+        client_id = form.get("client_id")
+        redirect_uri = form.get("redirect_uri")
+        state = form.get("state") or ""
+        code_challenge = form.get("code_challenge")
+        code_challenge_method = form.get("code_challenge_method") or "plain"
+        subject_id = form.get("subject_id")
+        confirmation = form.get("confirmation")
+        store: Store = app.state.store
+        with store.read() as conn:
+            client = lookup_oauth_client(conn, client_id)
+        if not client or not redirect_uri or redirect_uri not in json.loads(client["redirect_uris"]):
+            return HTMLResponse(
+                "<h2>Invalid OAuth request</h2><p>Unknown client or unregistered redirect_uri.</p>",
+                status_code=400,
+            )
+        if not code_challenge or code_challenge_method != "S256":
+            return oauth_error_redirect(redirect_uri, "invalid_request",
+                                        "PKCE code_challenge_method=S256 is required", state or None)
+        if not subject_id or not confirmation:
+            return authorize_form(client_id, redirect_uri, state, code_challenge, "S256",
+                                  "Subject ID and confirmation are required.")
+        with store.write() as conn:
+            try:
+                subject = confirm_subject(conn, request, subject_id, confirmation)
+            except HTTPException as exc:
+                if exc.status_code == 429:
+                    return authorize_form(client_id, redirect_uri, state, code_challenge, "S256",
+                                          "Too many confirmation attempts. Wait a minute and try again.",
+                                          status_code=429)
+                return authorize_form(client_id, redirect_uri, state, code_challenge, "S256",
+                                      "Subject confirmation failed.", status_code=401)
+            code = new_token()
+            conn.execute(
+                """INSERT INTO oauth_codes
+                   (code_hash, client_id, redirect_uri, code_challenge, subject_id, group_id, expires_at, used_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, NULL)""",
+                (token_hash(code), client_id, redirect_uri, code_challenge,
+                 subject["subject_id"], subject["group_id"], now_ms() + 600_000),
+            )
+        params = {"code": code}
+        if state:
+            params["state"] = state
+        separator = "&" if "?" in redirect_uri else "?"
+        return Response(
+            status_code=302,
+            headers={"Location": redirect_uri + separator + urlencode(params)},
+        )
+
+    @app.post("/oauth/token")
+    async def oauth_token(request: Request):
+        content_type = request.headers.get("content-type", "")
+        if "application/json" in content_type:
+            try:
+                params = await request.json()
+            except (ValueError, UnicodeDecodeError):
+                params = {}
+            if not isinstance(params, dict):
+                params = {}
+        else:
+            form = await request.form()
+            params = dict(form)
+        grant_type = params.get("grant_type")
+
+        def oauth_error(status_code: int, error: str, description: str):
+            return JSONResponse({"error": error, "error_description": description}, status_code=status_code)
+
+        if grant_type != "authorization_code":
+            return oauth_error(400, "unsupported_grant_type",
+                               "Only grant_type=authorization_code is supported in v1 (no refresh tokens)")
+        code = params.get("code")
+        client_id = params.get("client_id")
+        redirect_uri = params.get("redirect_uri")
+        code_verifier = params.get("code_verifier")
+        if not code or not client_id or not redirect_uri or not code_verifier:
+            return oauth_error(400, "invalid_request",
+                               "code, client_id, redirect_uri and code_verifier are required")
+        store: Store = app.state.store
+        with store.write() as conn:
+            row = conn.execute(
+                "SELECT * FROM oauth_codes WHERE code_hash = ?", (token_hash(code),)
+            ).fetchone()
+            if not row:
+                return oauth_error(400, "invalid_grant", "Unknown authorization code")
+            if row["used_at"] is not None or row["expires_at"] <= now_ms():
+                return oauth_error(400, "invalid_grant", "Authorization code is expired or already used")
+            if row["client_id"] != client_id or row["redirect_uri"] != redirect_uri:
+                return oauth_error(400, "invalid_grant", "Authorization code does not match this client or redirect_uri")
+            try:
+                verifier_bytes = code_verifier.encode("ascii")
+            except (UnicodeEncodeError, AttributeError):
+                return oauth_error(400, "invalid_grant", "PKCE code_verifier is not valid ASCII")
+            expected = base64.urlsafe_b64encode(
+                hashlib.sha256(verifier_bytes).digest()
+            ).rstrip(b"=").decode("ascii")
+            if not hmac.compare_digest(expected, row["code_challenge"]):
+                return oauth_error(400, "invalid_grant", "PKCE code_verifier does not match the challenge")
+            subject = conn.execute(
+                "SELECT * FROM subjects WHERE subject_id = ?", (row["subject_id"],)
+            ).fetchone()
+            if not subject:
+                return oauth_error(400, "invalid_grant", "Subject no longer exists")
+            conn.execute("UPDATE oauth_codes SET used_at = ? WHERE code_hash = ?", (now_ms(), token_hash(code)))
+            _session_id, token = open_session_for_subject(conn, subject)
+        return {
+            "access_token": token,
+            "token_type": "Bearer",
+            "scope": params.get("scope") or "relay",
+        }
+
+    @app.get("/.well-known/oauth-authorization-server", response_model=dict)
+    async def oauth_authorization_server_metadata(request: Request):
+        origin = oauth_origin(request)
+        return {
+            "issuer": origin,
+            "authorization_endpoint": origin + "/oauth/authorize",
+            "token_endpoint": origin + "/oauth/token",
+            "registration_endpoint": origin + "/oauth/register",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code"],
+            "code_challenge_methods_supported": ["S256"],
+            "scopes_supported": ["relay"],
+            "token_endpoint_auth_methods_supported": ["none"],
+        }
+
+    @app.get("/.well-known/oauth-protected-resource", response_model=dict)
+    async def oauth_protected_resource_metadata(request: Request):
+        origin = oauth_origin(request)
+        return {
+            "resource": origin + "/mcp",
+            "authorization_servers": [origin],
+            "scopes_supported": ["relay"],
+            "bearer_methods_supported": ["header", "query"],
+        }
 
     @app.post("/subjects", status_code=201, response_model=dict)
     async def create_subject(body: SubjectCreate, _: None = Depends(require_admin)):

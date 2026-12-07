@@ -1,4 +1,8 @@
 {$RELAY_SITE} {
+    handle /.well-known/* {
+        reverse_proxy relay:8787
+    }
+
     handle /mcp* {
         reverse_proxy mcp:8788
     }

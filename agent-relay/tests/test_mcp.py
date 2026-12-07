@@ -16,7 +16,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from agent_relay.app import create_app
-from agent_relay.mcp_server import create_mcp_server
+from agent_relay.mcp_server import create_mcp_http_app
 from agent_relay.runner import MCPAgentRunner
 
 
@@ -48,7 +48,7 @@ def test_mcp_end_to_end_over_streamable_http():
         rest_port, mcp_port = free_port(), free_port()
         rest_url = f"http://127.0.0.1:{rest_port}"
         rest_app = create_app(f"{directory}/relay.db", "test-admin-token")
-        mcp_app = create_mcp_server(rest_url, host="127.0.0.1", port=mcp_port).streamable_http_app()
+        mcp_app = create_mcp_http_app(rest_url, host="127.0.0.1", port=mcp_port)
         rest_server = uvicorn.Server(uvicorn.Config(rest_app, host="127.0.0.1", port=rest_port, log_level="error"))
         mcp_server = uvicorn.Server(uvicorn.Config(mcp_app, host="127.0.0.1", port=mcp_port, log_level="error"))
         threads = [threading.Thread(target=server.run, daemon=True) for server in (rest_server, mcp_server)]
@@ -57,7 +57,7 @@ def test_mcp_end_to_end_over_streamable_http():
         wait_port(rest_port)
         wait_port(mcp_port)
         try:
-            with httpx.Client(base_url=rest_url, headers={"X-Admin-Token": "test-admin-token"}) as client:
+            with httpx.Client(base_url=rest_url, headers={"X-Admin-Token": "test-admin-token"}, trust_env=False) as client:
                 a = client.post("/subjects", json={"subject_id": "agent_a", "kind": "agent", "display_name": "A"}).json()
                 b = client.post("/subjects", json={"subject_id": "agent_b", "kind": "agent", "display_name": "B"}).json()
                 sa = client.post("/sessions/open", json={
@@ -71,7 +71,7 @@ def test_mcp_end_to_end_over_streamable_http():
 
             async def exercise():
                 async with (
-                    streamable_http_client(mcp_url, http_client=httpx.AsyncClient(headers={"Authorization": f"Bearer {token_a}"})) as (read, write, _),
+                    streamable_http_client(mcp_url, http_client=httpx.AsyncClient(headers={"Authorization": f"Bearer {token_a}"}, trust_env=False)) as (read, write, _),
                     ClientSession(read, write) as session,
                 ):
                         await session.initialize()
@@ -88,7 +88,7 @@ def test_mcp_end_to_end_over_streamable_http():
                         tool_data(await session.call_tool("relay_transfer_orchestrator", {"to_session_id": sb["session_id"]}))
 
                 async with (
-                    streamable_http_client(mcp_url, http_client=httpx.AsyncClient(headers={"Authorization": f"Bearer {token_b}"})) as (read, write, _),
+                    streamable_http_client(mcp_url, http_client=httpx.AsyncClient(headers={"Authorization": f"Bearer {token_b}"}, trust_env=False)) as (read, write, _),
                     ClientSession(read, write) as session,
                 ):
                         await session.initialize()
@@ -100,7 +100,7 @@ def test_mcp_end_to_end_over_streamable_http():
                         assert tool_data(await session.call_tool("relay_get_orchestrator"))["orchestrator"]["session_id"] == who["session_id"]
 
                 async with (
-                    streamable_http_client(mcp_url, http_client=httpx.AsyncClient(headers={"Authorization": f"Bearer {token_a}"})) as (read, write, _),
+                    streamable_http_client(mcp_url, http_client=httpx.AsyncClient(headers={"Authorization": f"Bearer {token_a}"}, trust_env=False)) as (read, write, _),
                     ClientSession(read, write) as session,
                 ):
                     await session.initialize()
@@ -115,7 +115,7 @@ def test_mcp_end_to_end_over_streamable_http():
                 assert (await runner.run_once(wait_seconds=2))["state"] == "succeeded"
 
                 async with (
-                    streamable_http_client(mcp_url, http_client=httpx.AsyncClient(headers={"Authorization": f"Bearer {token_a}"})) as (read, write, _),
+                    streamable_http_client(mcp_url, http_client=httpx.AsyncClient(headers={"Authorization": f"Bearer {token_a}"}, trust_env=False)) as (read, write, _),
                     ClientSession(read, write) as session,
                 ):
                     await session.initialize()
@@ -124,13 +124,22 @@ def test_mcp_end_to_end_over_streamable_http():
                     inbox = tool_data(await session.call_tool("relay_inbox"))
                     assert inbox["messages"][0]["topic"] == "task.completed"
 
-                async with (
-                    streamable_http_client(mcp_url, http_client=httpx.AsyncClient()) as (read, write, _),
-                    ClientSession(read, write) as session,
-                ):
-                        await session.initialize()
-                        denied = await session.call_tool("relay_whoami")
-                        assert denied.isError
+                # Anonymous clients no longer get a tool-level error: the HTTP
+                # guard answers 401 with WWW-Authenticate so OAuth clients
+                # start their authorization flow.
+                with httpx.Client(trust_env=False) as probe:
+                    denied = probe.post(
+                        mcp_url,
+                        json={
+                            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                       "clientInfo": {"name": "probe", "version": "1"}},
+                        },
+                        headers={"Content-Type": "application/json",
+                                 "Accept": "application/json, text/event-stream"},
+                    )
+                    assert denied.status_code == 401
+                    assert "resource_metadata=" in denied.headers.get("www-authenticate", "")
 
                 parameters = StdioServerParameters(
                     command=sys.executable,
