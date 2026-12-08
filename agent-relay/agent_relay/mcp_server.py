@@ -19,7 +19,6 @@ import asyncio
 import json
 import os
 from typing import Any
-from urllib.parse import parse_qs
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -59,9 +58,6 @@ class _RequireRelayIdentity:
         authorization = headers.get("authorization")
         if authorization and authorization.lower().startswith("bearer "):
             token = authorization[7:].strip()
-        if not token:
-            query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
-            token = (query.get("token") or query.get("access_token") or [None])[0]
         if token and len(token) <= 512 and await self._valid(token):
             return await self.app(scope, receive, send)
         origin = public_origin(headers, scope.get("scheme", "https"))
@@ -122,7 +118,7 @@ def create_mcp_server(
             "never ask for or invent credentials. Use relay_list_agents to discover recipients, "
             "relay_send_message for asynchronous delivery, relay_inbox to receive messages, "
             "relay_ack_message after handling, and relay_send_message with reply_to to respond. "
-            "The receiving Agent owns its own execution runtime; Relay only routes messages."
+            "The receiving Agent owns its own execution runtime. If a wake webhook is registered, Relay sends a signed-in bearer callback containing the message ID; the Agent host must start or resume its own runtime and fetch the inbox. Relay never executes a model."
         ),
         host=host,
         port=port,
@@ -136,12 +132,8 @@ def create_mcp_server(
         request = ctx.request_context.request
         authorization = request.headers.get("authorization") if request else None
         token = None
-        if authorization and authorization.startswith("Bearer "):
+        if authorization and authorization.lower().startswith("bearer "):
             token = authorization[7:]
-        if not token and request is not None:
-            # Generic fallback for URL-only clients that cannot set a header:
-            # /mcp?token=<session_token> (or ?access_token=...).
-            token = request.query_params.get("token") or request.query_params.get("access_token")
         if not token:
             raise ToolError(
                 "Missing Relay identity. Configure AGENT_RELAY_SESSION_TOKEN, "
@@ -205,9 +197,10 @@ def create_mcp_server(
     @server.tool()
     def relay_agent_heartbeat(
         ctx: Context, adapter: str | None = None, capabilities: list[str] | None = None,
+        wake_url: str | None = None, wake_token: str | None = None,
     ) -> dict[str, Any]:
-        """Mark this agent online and optionally update its adapter and capabilities."""
-        return invoke(ctx, "agent_heartbeat", adapter, capabilities)
+        """Mark online and register an HTTPS webhook that wakes this Agent runtime when messages arrive."""
+        return invoke(ctx, "agent_heartbeat", adapter, capabilities, wake_url, wake_token)
 
     @server.tool()
     def relay_ack_message(ctx: Context, message_id: str) -> dict[str, Any]:
