@@ -28,6 +28,7 @@ from .models import (
     SubjectCreate,
 )
 from .security import new_token, public_origin, token_hash, token_matches
+from .wake import wake_dispatch_loop
 
 
 def now_ms() -> int:
@@ -87,9 +88,13 @@ def create_app(
     async def lifespan(app: FastAPI):
         store = Store(db_path, synchronous)
         app.state.store = store
+        stop_wake = asyncio.Event()
+        wake_task = asyncio.create_task(wake_dispatch_loop(store, stop_wake))
         try:
             yield
         finally:
+            stop_wake.set()
+            await wake_task
             store.close()
 
     app = FastAPI(
@@ -116,7 +121,7 @@ def create_app(
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid admin token")
 
     def authenticate(conn: sqlite3.Connection, authorization: str | None, session_id: str | None = None):
-        if not authorization or not authorization.startswith("Bearer "):
+        if not authorization or not authorization.lower().startswith("bearer "):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Bearer session token required")
         token = authorization[7:]
         if not token or len(token) > 512:
@@ -469,7 +474,7 @@ subject was created). Nothing is stored in the browser.</p>
             "resource": origin + "/mcp",
             "authorization_servers": [origin],
             "scopes_supported": ["relay"],
-            "bearer_methods_supported": ["header", "query"],
+            "bearer_methods_supported": ["header"],
         }
 
     @app.post("/subjects", status_code=201, response_model=dict)
@@ -570,11 +575,13 @@ subject was created). Nothing is stored in the browser.</p>
                 """INSERT INTO agent_profiles (agent_id, adapter, capabilities, last_seen_at, created_at)
                    VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(agent_id) DO UPDATE SET last_seen_at = excluded.last_seen_at,
-                     adapter = COALESCE(?, adapter), capabilities = COALESCE(?, capabilities)""",
+                     adapter = COALESCE(?, adapter), capabilities = COALESCE(?, capabilities),
+                     wake_url = COALESCE(?, wake_url), wake_token = COALESCE(?, wake_token)""",
                 (session["agent_id"], body.adapter or "generic", json.dumps(body.capabilities or []),
-                 timestamp, timestamp, body.adapter, json.dumps(body.capabilities) if body.capabilities is not None else None),
+                 timestamp, timestamp, body.adapter, json.dumps(body.capabilities) if body.capabilities is not None else None,
+                 body.wake_url, body.wake_token),
             )
-        return {"agent_id": session["agent_id"], "online": True, "last_seen_at": timestamp}
+        return {"agent_id": session["agent_id"], "online": True, "wake_configured": bool(body.wake_url), "last_seen_at": timestamp}
 
     @app.get("/agents", response_model=dict)
     async def list_agents(authorization: str | None = Header(default=None)):
@@ -583,7 +590,8 @@ subject was created). Nothing is stored in the browser.</p>
             rows = conn.execute(
                 """SELECT s.subject_id AS agent_id, s.display_name,
                    COALESCE(p.adapter, 'generic') AS adapter,
-                   COALESCE(p.capabilities, '[]') AS capabilities, p.last_seen_at
+                   COALESCE(p.capabilities, '[]') AS capabilities, p.last_seen_at,
+                   CASE WHEN p.wake_url IS NULL THEN 0 ELSE 1 END AS wake_configured
                    FROM subjects s LEFT JOIN agent_profiles p ON p.agent_id = s.subject_id
                    WHERE s.kind = 'agent' AND s.group_id = ? ORDER BY s.subject_id""",
                 (session["group_id"],),
@@ -631,6 +639,10 @@ subject was created). Nothing is stored in the browser.</p>
              body.recipient_agent, session["group_id"], body.topic, payload, body.reply_to,
              body.idempotency_key, fingerprint, now_ms()),
         ).fetchone()
+        conn.execute(
+            "INSERT INTO wake_outbox (message_id, agent_id, group_id, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (row["id"], body.recipient_agent, session["group_id"], now_ms(), now_ms(), now_ms()),
+        )
         return message_public(row)
 
     @app.post("/messages/send", status_code=201, response_model=dict)
@@ -662,6 +674,11 @@ subject was created). Nothing is stored in the browser.</p>
                 [(message_id, session["subject_id"], session["session_id"], session["agent_id"],
                   item.recipient_agent, session["group_id"], item.topic,
                   json.dumps(item.payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False), timestamp)
+                 for message_id, item in zip(ids, items)],
+            )
+            conn.executemany(
+                "INSERT INTO wake_outbox (message_id, agent_id, group_id, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [(message_id, item.recipient_agent, session["group_id"], timestamp, timestamp, timestamp)
                  for message_id, item in zip(ids, items)],
             )
             if body.compact:
