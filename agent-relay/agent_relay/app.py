@@ -696,6 +696,7 @@ subject was created). Nothing is stored in the browser.</p>
         authorization: str | None = Header(default=None),
     ):
         store: Store = app.state.store
+        # after_seq is retained for API compatibility; unacknowledged messages always win over cursors.
         deadline = asyncio.get_running_loop().time() + wait_seconds
         while True:
             with store.read() as conn:
@@ -711,9 +712,9 @@ subject was created). Nothing is stored in the browser.</p>
                 with store.write() as conn:
                     session = authenticate(conn, authorization)
                     rows = conn.execute(
-                        """SELECT * FROM messages WHERE recipient_agent = ? AND group_id = ? AND seq > ?
+                        """SELECT * FROM messages WHERE recipient_agent = ? AND group_id = ?
                            AND status != 'processed' ORDER BY seq LIMIT ?""",
-                        (session["agent_id"], session["group_id"], after_seq, limit),
+                        (session["agent_id"], session["group_id"], limit),
                     ).fetchall()
                     if rows:
                         conn.execute(
