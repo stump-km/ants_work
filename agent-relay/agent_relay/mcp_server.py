@@ -131,7 +131,7 @@ def create_mcp_server(
         if not token:
             raise ToolError(
                 "Missing Relay identity. Configure AGENT_RELAY_SESSION_TOKEN, "
-                "a Bearer header, or ?token=<session_token> in the MCP URL. "
+                "a Bearer header. "
                 "OAuth clients authenticate via the relay's /oauth/authorize flow."
             )
         if len(token) > 512:
