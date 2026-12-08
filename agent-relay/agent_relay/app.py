@@ -581,7 +581,8 @@ subject was created). Nothing is stored in the browser.</p>
                  timestamp, timestamp, body.adapter, json.dumps(body.capabilities) if body.capabilities is not None else None,
                  body.wake_url, body.wake_token),
             )
-        return {"agent_id": session["agent_id"], "online": True, "wake_configured": bool(body.wake_url), "last_seen_at": timestamp}
+        configured = conn.execute("SELECT wake_url FROM agent_profiles WHERE agent_id = ?", (session["agent_id"],)).fetchone()
+        return {"agent_id": session["agent_id"], "online": True, "wake_configured": bool(configured and configured["wake_url"]), "last_seen_at": timestamp}
 
     @app.get("/agents", response_model=dict)
     async def list_agents(authorization: str | None = Header(default=None)):
