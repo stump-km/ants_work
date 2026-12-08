@@ -62,6 +62,7 @@ def test_subject_confirmation_and_session_auth(ctx):
         "subject_id": "user_01", "confirmation": "wrong", "agent_id": "agent_a",
     }).status_code == 401
     session = ctx.open()
+    assert ctx.client.get("/agents", headers={"Authorization": "bEaReR " + session["session_token"]}).status_code == 200
     assert ctx.client.get(f"/sessions/{session['session_id']}").status_code == 401
     assert ctx.client.get(f"/sessions/{session['session_id']}", headers=ctx.auth(session)).json()["subject_id"] == "user_01"
 
@@ -186,6 +187,14 @@ def test_agent_heartbeat_and_online_status(ctx):
         "wake_url": "https://agent.example.com/relay-wake", "wake_token": "x" * 32,
     })
     assert configured.status_code == 200 and configured.json()["wake_configured"]
+    with ctx.app.state.store.write() as conn:
+        conn.execute("INSERT INTO wake_outbox (message_id, agent_id, group_id, next_attempt_at, created_at, updated_at) SELECT id, 'agent_a', 'default', 0, 0, 0 FROM messages LIMIT 1")
+        conn.execute("UPDATE wake_outbox SET status='unsupported' WHERE agent_id='agent_a'")
+    ctx.client.post("/agents/heartbeat", headers=ctx.auth(a), json={
+        "wake_url": "https://agent.example.com/relay-wake",
+    })
+    with ctx.app.state.store.read() as conn:
+        assert conn.execute("SELECT status FROM wake_outbox WHERE agent_id='agent_a'").fetchone()["status"] == "pending"
 
 
 def test_long_poll_wakes_on_message(ctx):
