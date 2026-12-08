@@ -112,7 +112,7 @@ def create_mcp_server(
             "never ask for or invent credentials. Use relay_list_agents to discover recipients, "
             "relay_send_message for asynchronous delivery, relay_inbox to receive messages, "
             "relay_ack_message after handling, and relay_send_message with reply_to to respond. "
-            "The receiving Agent owns its own execution runtime. If a wake webhook is registered, Relay sends a authenticated Bearer callback containing the message ID; the Agent host must start or resume its own runtime and fetch the inbox. Relay never executes a model."
+            "The receiving Agent owns its own execution runtime. If a wake webhook is registered, Relay sends an authenticated Bearer callback containing the message ID; the Agent host must start or resume its own runtime and fetch the inbox. Relay never executes a model."
         ),
         host=host,
         port=port,
