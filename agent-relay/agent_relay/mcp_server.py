@@ -1,18 +1,12 @@
 """MCP front end for Agent Relay.
 
-Identity comes from AGENT_RELAY_SESSION_TOKEN (stdio), the HTTP Authorization
-header (Streamable HTTP), or the `?token=<session_token>` query parameter.
-The query parameter exists for URL-only clients (e.g. the Gemini app) that
-cannot set a custom header: they connect to /mcp?token=<session_token>.
-Tokens are never exposed as model-visible tool args.
-
-For the Streamable HTTP transport, use create_mcp_http_app(): it wraps the
-FastMCP app in _RequireRelayIdentity, which answers 401 with a
-WWW-Authenticate header pointing at the OAuth protected-resource metadata
-when a request carries no valid relay session token (Bearer header or
-?token=). That is what makes standards-compliant MCP clients (ChatGPT,
-Gemini, Claude) start their OAuth flow instead of connecting anonymously.
+Identity comes from AGENT_RELAY_SESSION_TOKEN (stdio) or the HTTP
+Authorization: Bearer header. Query-string tokens are deliberately rejected
+because URLs are commonly retained in proxy logs, browser history and traces.
+OAuth-capable MCP clients obtain a session token through authorization code
++ PKCE.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -32,7 +26,7 @@ class _RequireRelayIdentity:
 
     Lets a request through when the MCP server is bound to one identity via
     AGENT_RELAY_SESSION_TOKEN, or when the request carries a valid relay
-    session token (Authorization: Bearer, or ?token= / ?access_token=).
+    session token in the Authorization: Bearer header.
     Anything else gets HTTP 401 with a WWW-Authenticate header pointing at
     the OAuth protected-resource metadata, so OAuth-capable MCP clients
     start their authorization flow instead of connecting anonymously.
@@ -118,7 +112,7 @@ def create_mcp_server(
             "never ask for or invent credentials. Use relay_list_agents to discover recipients, "
             "relay_send_message for asynchronous delivery, relay_inbox to receive messages, "
             "relay_ack_message after handling, and relay_send_message with reply_to to respond. "
-            "The receiving Agent owns its own execution runtime. If a wake webhook is registered, Relay sends a signed-in bearer callback containing the message ID; the Agent host must start or resume its own runtime and fetch the inbox. Relay never executes a model."
+            "The receiving Agent owns its own execution runtime. If a wake webhook is registered, Relay sends a authenticated Bearer callback containing the message ID; the Agent host must start or resume its own runtime and fetch the inbox. Relay never executes a model."
         ),
         host=host,
         port=port,
