@@ -239,6 +239,7 @@ def create_app(
         body = f"""<!doctype html><meta charset=utf-8><title>Agent Relay: authorize</title>
 <body style="font-family:sans-serif;max-width:520px;margin:40px auto;padding:0 16px">
 <h2>Connect to Agent Relay</h2>
+<p><strong>Requesting client:</strong> {html.escape(client_name or client_id)}</p>
 <p>An MCP client wants to act on behalf of one of your relay subjects.
 Enter the subject and its confirmation (the secret shown once when the
 subject was created). Nothing is stored in the browser.</p>
