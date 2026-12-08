@@ -108,7 +108,8 @@ B 的接收端调用 `relay_inbox`（或 REST `GET /messages/inbox`）取得消�
 
 - 默认监听 `127.0.0.1`；公网部署必须使用 TLS。
 - Admin Token、一次性 confirmation 与 Session Token 不得写入仓库。
-- 服务端保存敏感令牌的哈希值；MCP 工具不把 Token 暴露给模型参数。
+- Session Token 与 confirmation 以哈希形式保存；可选 wake_token 为发送 webhook 所需的共享密钥，当前保存在 SQLite 中，必须限制数据库文件权限并纳入备份保护。
+- MCP 仅接受 Authorization Bearer Header 或 stdio 环境变量，不接受 URL query token，避免凭据进入代理日志、浏览器历史和追踪系统。
 - 当前采用单机 SQLite；单实例适合 2 vCPU / 4 GB VPS 的轻量消息服务。多实例部署前应迁移到支持并发写入的数据库。
 - 每个 Agent 当前限制一个活跃 Session；同一身份多消费者需要先定义竞争消费与投递租约语义。
 
