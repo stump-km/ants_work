@@ -193,7 +193,6 @@ def test_agent_heartbeat_and_online_status(ctx):
     })
     assert sent.status_code == 201
     with ctx.app.state.store.write() as conn:
-        conn.execute("INSERT INTO wake_outbox (message_id, agent_id, group_id, next_attempt_at, created_at, updated_at) SELECT id, 'agent_a', 'default', 0, 0, 0 FROM messages LIMIT 1")
         conn.execute("UPDATE wake_outbox SET status='unsupported' WHERE agent_id='agent_a'")
     ctx.client.post("/agents/heartbeat", headers=ctx.auth(a), json={
         "wake_url": "https://127.0.0.1/relay-wake",
