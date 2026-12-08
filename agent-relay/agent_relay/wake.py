@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import socket
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -66,7 +69,16 @@ async def wake_dispatch_loop(store: Store, stop: asyncio.Event) -> None:
             "group_id": event["group_id"],
         }
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), follow_redirects=False) as client:
+            parsed = urlparse(event["wake_url"])
+            if parsed.scheme != "https" or not parsed.hostname:
+                raise ValueError("Invalid wake endpoint")
+            addresses = await asyncio.to_thread(
+                socket.getaddrinfo, parsed.hostname, parsed.port or 443, 0, socket.SOCK_STREAM
+            )
+            resolved = {ipaddress.ip_address(item[4][0]) for item in addresses}
+            if not resolved or any(not address.is_global for address in resolved):
+                raise ValueError("Wake endpoint resolves to a non-public address")
+            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0), follow_redirects=False, trust_env=False) as client:
                 response = await client.post(event["wake_url"], json=payload, headers=headers)
             if 200 <= response.status_code < 300:
                 with store.write() as conn:
