@@ -108,6 +108,7 @@ def create_app(
     app.state.confirm_failures = confirm_failures
     app.state.confirm_window_seconds = confirm_window_seconds
     app.state.confirmation_attempts: dict[tuple[str, str], list[int]] = {}
+    app.state.oauth_registration_attempts: dict[str, list[int]] = {}
 
     app.add_middleware(RequestGuard, max_body_bytes=max_body_bytes)
 
@@ -224,6 +225,7 @@ def create_app(
     def authorize_form(
         client_id: str, redirect_uri: str, state: str, code_challenge: str,
         code_challenge_method: str, error: str | None = None, status_code: int = 200,
+        client_name: str | None = None,
     ) -> HTMLResponse:
         fields = "".join(
             f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
@@ -290,6 +292,17 @@ subject was created). Nothing is stored in the browser.</p>
         ):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "redirect_uris must be a non-empty list of valid URLs")
         client_name = body.get("client_name") if isinstance(body, dict) else None
+        ip = request.client.host if request.client else "unknown"
+        current = app.state.oauth_registration_attempts.get(ip)
+        monotonic_now = int(time.monotonic())
+        if not current or monotonic_now >= current[1]:
+            if len(app.state.oauth_registration_attempts) >= 10_000:
+                app.state.oauth_registration_attempts.pop(next(iter(app.state.oauth_registration_attempts)))
+            current = [0, monotonic_now + 3600]
+            app.state.oauth_registration_attempts[ip] = current
+        current[0] += 1
+        if current[0] > 20:
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "OAuth client registration rate limit exceeded")
         client_id = "cli_" + new_token()
         store: Store = app.state.store
         with store.write() as conn:
@@ -338,7 +351,7 @@ subject was created). Nothing is stored in the browser.</p>
         if code_challenge_method != "S256":
             return oauth_error_redirect(redirect_uri, "invalid_request",
                                         "Only PKCE code_challenge_method=S256 is supported", state)
-        return authorize_form(client_id, redirect_uri, state or "", code_challenge, "S256")
+        return authorize_form(client_id, redirect_uri, state or "", code_challenge, "S256", client_name=client["client_name"])
 
     @app.post("/oauth/authorize")
     async def oauth_authorize_post(request: Request):
@@ -363,7 +376,7 @@ subject was created). Nothing is stored in the browser.</p>
                                         "PKCE code_challenge_method=S256 is required", state or None)
         if not subject_id or not confirmation:
             return authorize_form(client_id, redirect_uri, state, code_challenge, "S256",
-                                  "Subject ID and confirmation are required.")
+                                  "Subject ID and confirmation are required.", client_name=client["client_name"])
         with store.write() as conn:
             try:
                 subject = confirm_subject(conn, request, subject_id, confirmation)
@@ -371,9 +384,9 @@ subject was created). Nothing is stored in the browser.</p>
                 if exc.status_code == 429:
                     return authorize_form(client_id, redirect_uri, state, code_challenge, "S256",
                                           "Too many confirmation attempts. Wait a minute and try again.",
-                                          status_code=429)
+                                          status_code=429, client_name=client["client_name"])
                 return authorize_form(client_id, redirect_uri, state, code_challenge, "S256",
-                                      "Subject confirmation failed.", status_code=401)
+                                      "Subject confirmation failed.", status_code=401, client_name=client["client_name"])
             code = new_token()
             conn.execute(
                 """INSERT INTO oauth_codes
