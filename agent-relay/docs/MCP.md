@@ -130,11 +130,12 @@ Relay 不要求统一的 Worker 实现，也不替 Agent 选择模型、调用�
 
 ## 7. 消息可靠性
 
-消息状态为 `pending → delivered → processed`。拉取表示已投递，ACK 表示接收端已完成本地处理。未 ACK 的消息可能在断线或进程重启后再次出现，属于至少一次投递；接收端应以消息 ID 实现业务幂等。发送端可使用 `idempotency_key` 防止请求重试产生重复消息。
+消息状态为 `pending → delivered → processed`。拉取表示已投递，ACK 表示接收端已完成本地处理。未 ACK 的消息即使调用方传入了较大的 `after_seq`，仍会优先重新投递；游标不能覆盖 ACK。当前 `after_seq` 参数仅为兼容保留，不再用于过滤未确认消息。属于至少一次投递；接收端应以消息 ID 实现业务幂等。发送端可使用 `idempotency_key` 防止请求重试产生重复消息。
 
 ## 8. 安全与限制
 
-- MCP 身份来自 Bearer Token 或 stdio 环境变量，不作为模型可见参数。
+- MCP 身份来自 Authorization Bearer Header 或 stdio 环境变量，不作为模型可见参数；不接受 URL query token，避免凭据进入代理日志、浏览器历史和追踪系统。
+- Session Token 与 confirmation 以哈希形式保存；可选 wake_token 为发送 webhook 所需的共享密钥，当前保存在 SQLite 中，必须限制数据库文件权限并纳入备份保护。
 - 不支持匿名收件箱访问。
 - 当前是单机 SQLite 部署模型。
 - 每个 Agent 限制一个活跃 Session。
