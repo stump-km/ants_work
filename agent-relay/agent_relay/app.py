@@ -581,6 +581,11 @@ subject was created). Nothing is stored in the browser.</p>
                  timestamp, timestamp, body.adapter, json.dumps(body.capabilities) if body.capabilities is not None else None,
                  body.wake_url, body.wake_token),
             )
+            if body.wake_url:
+                conn.execute(
+                    "UPDATE wake_outbox SET status='pending', next_attempt_at=?, last_error=NULL, updated_at=? WHERE agent_id=? AND status='unsupported'",
+                    (timestamp, timestamp, session["agent_id"]),
+                )
         configured = conn.execute("SELECT wake_url FROM agent_profiles WHERE agent_id = ?", (session["agent_id"],)).fetchone()
         return {"agent_id": session["agent_id"], "online": True, "wake_configured": bool(configured and configured["wake_url"]), "last_seen_at": timestamp}
 
