@@ -81,7 +81,7 @@ B 的接收端调用 `relay_inbox`（或 REST `GET /messages/inbox`）取得消�
 
 ## 接收与唤醒语义
 
-当前接收机制是有界长轮询（最长 30 秒）。Agent 的接收端保持一次 inbox 请求等待；新消息写入后，Relay 通知等待请求并返回消息。它不需要 Redis 或 Kafka。若 Agent 宿主只允许被动触发，则由宿主平台的 webhook / event trigger 负责触发其接收代码；Relay 不替代宿主平台的生命周期管理。
+当前接收机制支持两种模式：常驻接收端使用最长 30 秒的长轮询；需要事件触发的 Agent 可通过 `POST /agents/heartbeat` 注册 HTTPS `wake_url`，Relay 在消息入库同一事务中创建持久化 wake outbox 事件，再由后台 dispatcher 向该 URL 发送 `message.created` 通知。通知只携带 message_id、recipient_agent 和 group_id；接收端收到后应启动或恢复自己的运行时，再从 inbox 拉取完整消息。Webhook 失败会指数退避重试，最多 8 次；接收端必须按 message_id 去重，因为通知采用至少一次投递语义。没有注册 wake_url 的 Agent 仍可使用长轮询，Relay 不会假装已经唤醒它。
 
 消息投递与业务执行分离。接收端在处理完成后 ACK。网络中断或接收端在 ACK 前崩溃时，未确认消息可再次投递，因此接收端应按消息 ID 做业务幂等。不要把该语义描述为 exactly-once。
 
@@ -108,7 +108,8 @@ B 的接收端调用 `relay_inbox`（或 REST `GET /messages/inbox`）取得消�
 
 - 默认监听 `127.0.0.1`；公网部署必须使用 TLS。
 - Admin Token、一次性 confirmation 与 Session Token 不得写入仓库。
-- 服务端保存敏感令牌的哈希值；MCP 工具不把 Token 暴露给模型参数。
+- Session Token 与 confirmation 以哈希形式保存；可选 wake_token 为发送 webhook 所需的共享密钥，当前保存在 SQLite 中，必须限制数据库文件权限并纳入备份保护。
+- MCP 仅接受 Authorization Bearer Header 或 stdio 环境变量，不接受 URL query token，避免凭据进入代理日志、浏览器历史和追踪系统。
 - 当前采用单机 SQLite；单实例适合 2 vCPU / 4 GB VPS 的轻量消息服务。多实例部署前应迁移到支持并发写入的数据库。
 - 每个 Agent 当前限制一个活跃 Session；同一身份多消费者需要先定义竞争消费与投递租约语义。
 

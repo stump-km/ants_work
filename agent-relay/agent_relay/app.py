@@ -28,6 +28,7 @@ from .models import (
     SubjectCreate,
 )
 from .security import new_token, public_origin, token_hash, token_matches
+from .wake import wake_dispatch_loop
 
 
 def now_ms() -> int:
@@ -87,9 +88,13 @@ def create_app(
     async def lifespan(app: FastAPI):
         store = Store(db_path, synchronous)
         app.state.store = store
+        stop_wake = asyncio.Event()
+        wake_task = asyncio.create_task(wake_dispatch_loop(store, stop_wake))
         try:
             yield
         finally:
+            stop_wake.set()
+            await wake_task
             store.close()
 
     app = FastAPI(
@@ -103,6 +108,7 @@ def create_app(
     app.state.confirm_failures = confirm_failures
     app.state.confirm_window_seconds = confirm_window_seconds
     app.state.confirmation_attempts: dict[tuple[str, str], list[int]] = {}
+    app.state.oauth_registration_attempts: dict[str, list[int]] = {}
 
     app.add_middleware(RequestGuard, max_body_bytes=max_body_bytes)
 
@@ -116,7 +122,7 @@ def create_app(
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid admin token")
 
     def authenticate(conn: sqlite3.Connection, authorization: str | None, session_id: str | None = None):
-        if not authorization or not authorization.startswith("Bearer "):
+        if not authorization or not authorization.lower().startswith("bearer "):
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Bearer session token required")
         token = authorization[7:]
         if not token or len(token) > 512:
@@ -219,6 +225,7 @@ def create_app(
     def authorize_form(
         client_id: str, redirect_uri: str, state: str, code_challenge: str,
         code_challenge_method: str, error: str | None = None, status_code: int = 200,
+        client_name: str | None = None,
     ) -> HTMLResponse:
         fields = "".join(
             f'<input type="hidden" name="{name}" value="{html.escape(value, quote=True)}">'
@@ -232,6 +239,7 @@ def create_app(
         body = f"""<!doctype html><meta charset=utf-8><title>Agent Relay: authorize</title>
 <body style="font-family:sans-serif;max-width:520px;margin:40px auto;padding:0 16px">
 <h2>Connect to Agent Relay</h2>
+<p><strong>Requesting client:</strong> {html.escape(client_name or client_id)}</p>
 <p>An MCP client wants to act on behalf of one of your relay subjects.
 Enter the subject and its confirmation (the secret shown once when the
 subject was created). Nothing is stored in the browser.</p>
@@ -285,6 +293,17 @@ subject was created). Nothing is stored in the browser.</p>
         ):
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "redirect_uris must be a non-empty list of valid URLs")
         client_name = body.get("client_name") if isinstance(body, dict) else None
+        ip = request.client.host if request.client else "unknown"
+        current = app.state.oauth_registration_attempts.get(ip)
+        monotonic_now = int(time.monotonic())
+        if not current or monotonic_now >= current[1]:
+            if len(app.state.oauth_registration_attempts) >= 10_000:
+                app.state.oauth_registration_attempts.pop(next(iter(app.state.oauth_registration_attempts)))
+            current = [0, monotonic_now + 3600]
+            app.state.oauth_registration_attempts[ip] = current
+        current[0] += 1
+        if current[0] > 20:
+            raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "OAuth client registration rate limit exceeded")
         client_id = "cli_" + new_token()
         store: Store = app.state.store
         with store.write() as conn:
@@ -333,7 +352,7 @@ subject was created). Nothing is stored in the browser.</p>
         if code_challenge_method != "S256":
             return oauth_error_redirect(redirect_uri, "invalid_request",
                                         "Only PKCE code_challenge_method=S256 is supported", state)
-        return authorize_form(client_id, redirect_uri, state or "", code_challenge, "S256")
+        return authorize_form(client_id, redirect_uri, state or "", code_challenge, "S256", client_name=client["client_name"])
 
     @app.post("/oauth/authorize")
     async def oauth_authorize_post(request: Request):
@@ -358,7 +377,7 @@ subject was created). Nothing is stored in the browser.</p>
                                         "PKCE code_challenge_method=S256 is required", state or None)
         if not subject_id or not confirmation:
             return authorize_form(client_id, redirect_uri, state, code_challenge, "S256",
-                                  "Subject ID and confirmation are required.")
+                                  "Subject ID and confirmation are required.", client_name=client["client_name"])
         with store.write() as conn:
             try:
                 subject = confirm_subject(conn, request, subject_id, confirmation)
@@ -366,9 +385,9 @@ subject was created). Nothing is stored in the browser.</p>
                 if exc.status_code == 429:
                     return authorize_form(client_id, redirect_uri, state, code_challenge, "S256",
                                           "Too many confirmation attempts. Wait a minute and try again.",
-                                          status_code=429)
+                                          status_code=429, client_name=client["client_name"])
                 return authorize_form(client_id, redirect_uri, state, code_challenge, "S256",
-                                      "Subject confirmation failed.", status_code=401)
+                                      "Subject confirmation failed.", status_code=401, client_name=client["client_name"])
             code = new_token()
             conn.execute(
                 """INSERT INTO oauth_codes
@@ -469,7 +488,7 @@ subject was created). Nothing is stored in the browser.</p>
             "resource": origin + "/mcp",
             "authorization_servers": [origin],
             "scopes_supported": ["relay"],
-            "bearer_methods_supported": ["header", "query"],
+            "bearer_methods_supported": ["header"],
         }
 
     @app.post("/subjects", status_code=201, response_model=dict)
@@ -570,11 +589,19 @@ subject was created). Nothing is stored in the browser.</p>
                 """INSERT INTO agent_profiles (agent_id, adapter, capabilities, last_seen_at, created_at)
                    VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(agent_id) DO UPDATE SET last_seen_at = excluded.last_seen_at,
-                     adapter = COALESCE(?, adapter), capabilities = COALESCE(?, capabilities)""",
+                     adapter = COALESCE(?, adapter), capabilities = COALESCE(?, capabilities),
+                     wake_url = COALESCE(?, wake_url), wake_token = COALESCE(?, wake_token)""",
                 (session["agent_id"], body.adapter or "generic", json.dumps(body.capabilities or []),
-                 timestamp, timestamp, body.adapter, json.dumps(body.capabilities) if body.capabilities is not None else None),
+                 timestamp, timestamp, body.adapter, json.dumps(body.capabilities) if body.capabilities is not None else None,
+                 body.wake_url, body.wake_token),
             )
-        return {"agent_id": session["agent_id"], "online": True, "last_seen_at": timestamp}
+            if body.wake_url:
+                conn.execute(
+                    "UPDATE wake_outbox SET status='pending', next_attempt_at=?, last_error=NULL, updated_at=? WHERE agent_id=? AND status='unsupported'",
+                    (timestamp, timestamp, session["agent_id"]),
+                )
+        configured = conn.execute("SELECT wake_url FROM agent_profiles WHERE agent_id = ?", (session["agent_id"],)).fetchone()
+        return {"agent_id": session["agent_id"], "online": True, "wake_configured": bool(configured and configured["wake_url"]), "last_seen_at": timestamp}
 
     @app.get("/agents", response_model=dict)
     async def list_agents(authorization: str | None = Header(default=None)):
@@ -583,7 +610,8 @@ subject was created). Nothing is stored in the browser.</p>
             rows = conn.execute(
                 """SELECT s.subject_id AS agent_id, s.display_name,
                    COALESCE(p.adapter, 'generic') AS adapter,
-                   COALESCE(p.capabilities, '[]') AS capabilities, p.last_seen_at
+                   COALESCE(p.capabilities, '[]') AS capabilities, p.last_seen_at,
+                   CASE WHEN p.wake_url IS NULL THEN 0 ELSE 1 END AS wake_configured
                    FROM subjects s LEFT JOIN agent_profiles p ON p.agent_id = s.subject_id
                    WHERE s.kind = 'agent' AND s.group_id = ? ORDER BY s.subject_id""",
                 (session["group_id"],),
@@ -631,6 +659,10 @@ subject was created). Nothing is stored in the browser.</p>
              body.recipient_agent, session["group_id"], body.topic, payload, body.reply_to,
              body.idempotency_key, fingerprint, now_ms()),
         ).fetchone()
+        conn.execute(
+            "INSERT INTO wake_outbox (message_id, agent_id, group_id, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (row["id"], body.recipient_agent, session["group_id"], now_ms(), now_ms(), now_ms()),
+        )
         return message_public(row)
 
     @app.post("/messages/send", status_code=201, response_model=dict)
@@ -664,6 +696,11 @@ subject was created). Nothing is stored in the browser.</p>
                   json.dumps(item.payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False), timestamp)
                  for message_id, item in zip(ids, items)],
             )
+            conn.executemany(
+                "INSERT INTO wake_outbox (message_id, agent_id, group_id, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [(message_id, item.recipient_agent, session["group_id"], timestamp, timestamp, timestamp)
+                 for message_id, item in zip(ids, items)],
+            )
             if body.compact:
                 return {"message_ids": ids}
             marks = ",".join("?" for _ in ids)
@@ -678,6 +715,7 @@ subject was created). Nothing is stored in the browser.</p>
         authorization: str | None = Header(default=None),
     ):
         store: Store = app.state.store
+        # after_seq is retained for API compatibility; unacknowledged messages always win over cursors.
         deadline = asyncio.get_running_loop().time() + wait_seconds
         while True:
             with store.read() as conn:
@@ -685,23 +723,23 @@ subject was created). Nothing is stored in the browser.</p>
                 if not session["agent_id"]:
                     raise HTTPException(status.HTTP_400_BAD_REQUEST, "Session has no agent inbox")
                 rows = conn.execute(
-                    """SELECT * FROM messages WHERE recipient_agent = ? AND group_id = ? AND seq > ?
+                    """SELECT * FROM messages WHERE recipient_agent = ? AND group_id = ?
                        AND status != 'processed' ORDER BY seq LIMIT ?""",
-                    (session["agent_id"], session["group_id"], after_seq, limit),
+                    (session["agent_id"], session["group_id"], limit),
                 ).fetchall()
             if rows:
                 with store.write() as conn:
                     session = authenticate(conn, authorization)
                     rows = conn.execute(
-                        """SELECT * FROM messages WHERE recipient_agent = ? AND group_id = ? AND seq > ?
+                        """SELECT * FROM messages WHERE recipient_agent = ? AND group_id = ?
                            AND status != 'processed' ORDER BY seq LIMIT ?""",
-                        (session["agent_id"], session["group_id"], after_seq, limit),
+                        (session["agent_id"], session["group_id"], limit),
                     ).fetchall()
                     if rows:
                         conn.execute(
                             """UPDATE messages SET status = 'delivered', delivered_at = COALESCE(delivered_at, ?)
-                               WHERE recipient_agent = ? AND group_id = ? AND seq > ? AND seq <= ? AND status = 'pending'""",
-                            (now_ms(), session["agent_id"], session["group_id"], after_seq, rows[-1]["seq"]),
+                               WHERE recipient_agent = ? AND group_id = ? AND seq <= ? AND status = 'pending'""",
+                            (now_ms(), session["agent_id"], session["group_id"], rows[-1]["seq"]),
                         )
                         messages = []
                         for row in rows:

@@ -1,25 +1,18 @@
 """MCP front end for Agent Relay.
 
-Identity comes from AGENT_RELAY_SESSION_TOKEN (stdio), the HTTP Authorization
-header (Streamable HTTP), or the `?token=<session_token>` query parameter.
-The query parameter exists for URL-only clients (e.g. the Gemini app) that
-cannot set a custom header: they connect to /mcp?token=<session_token>.
-Tokens are never exposed as model-visible tool args.
-
-For the Streamable HTTP transport, use create_mcp_http_app(): it wraps the
-FastMCP app in _RequireRelayIdentity, which answers 401 with a
-WWW-Authenticate header pointing at the OAuth protected-resource metadata
-when a request carries no valid relay session token (Bearer header or
-?token=). That is what makes standards-compliant MCP clients (ChatGPT,
-Gemini, Claude) start their OAuth flow instead of connecting anonymously.
+Identity comes from AGENT_RELAY_SESSION_TOKEN (stdio) or the HTTP
+Authorization: Bearer header. Query-string tokens are deliberately rejected
+because URLs are commonly retained in proxy logs, browser history and traces.
+OAuth-capable MCP clients obtain a session token through authorization code
++ PKCE.
 """
+
 from __future__ import annotations
 
 import asyncio
 import json
 import os
 from typing import Any
-from urllib.parse import parse_qs
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -33,7 +26,7 @@ class _RequireRelayIdentity:
 
     Lets a request through when the MCP server is bound to one identity via
     AGENT_RELAY_SESSION_TOKEN, or when the request carries a valid relay
-    session token (Authorization: Bearer, or ?token= / ?access_token=).
+    session token in the Authorization: Bearer header.
     Anything else gets HTTP 401 with a WWW-Authenticate header pointing at
     the OAuth protected-resource metadata, so OAuth-capable MCP clients
     start their authorization flow instead of connecting anonymously.
@@ -59,9 +52,6 @@ class _RequireRelayIdentity:
         authorization = headers.get("authorization")
         if authorization and authorization.lower().startswith("bearer "):
             token = authorization[7:].strip()
-        if not token:
-            query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
-            token = (query.get("token") or query.get("access_token") or [None])[0]
         if token and len(token) <= 512 and await self._valid(token):
             return await self.app(scope, receive, send)
         origin = public_origin(headers, scope.get("scheme", "https"))
@@ -122,7 +112,7 @@ def create_mcp_server(
             "never ask for or invent credentials. Use relay_list_agents to discover recipients, "
             "relay_send_message for asynchronous delivery, relay_inbox to receive messages, "
             "relay_ack_message after handling, and relay_send_message with reply_to to respond. "
-            "The receiving Agent owns its own execution runtime; Relay only routes messages."
+            "The receiving Agent owns its own execution runtime. If a wake webhook is registered, Relay sends an authenticated Bearer callback containing the message ID; the Agent host must start or resume its own runtime and fetch the inbox. Relay never executes a model."
         ),
         host=host,
         port=port,
@@ -136,16 +126,12 @@ def create_mcp_server(
         request = ctx.request_context.request
         authorization = request.headers.get("authorization") if request else None
         token = None
-        if authorization and authorization.startswith("Bearer "):
+        if authorization and authorization.lower().startswith("bearer "):
             token = authorization[7:]
-        if not token and request is not None:
-            # Generic fallback for URL-only clients that cannot set a header:
-            # /mcp?token=<session_token> (or ?access_token=...).
-            token = request.query_params.get("token") or request.query_params.get("access_token")
         if not token:
             raise ToolError(
                 "Missing Relay identity. Configure AGENT_RELAY_SESSION_TOKEN, "
-                "a Bearer header, or ?token=<session_token> in the MCP URL. "
+                "a Bearer header. "
                 "OAuth clients authenticate via the relay's /oauth/authorize flow."
             )
         if len(token) > 512:
@@ -205,9 +191,10 @@ def create_mcp_server(
     @server.tool()
     def relay_agent_heartbeat(
         ctx: Context, adapter: str | None = None, capabilities: list[str] | None = None,
+        wake_url: str | None = None, wake_token: str | None = None,
     ) -> dict[str, Any]:
-        """Mark this agent online and optionally update its adapter and capabilities."""
-        return invoke(ctx, "agent_heartbeat", adapter, capabilities)
+        """Mark online and register an HTTPS webhook that wakes this Agent runtime when messages arrive."""
+        return invoke(ctx, "agent_heartbeat", adapter, capabilities, wake_url, wake_token)
 
     @server.tool()
     def relay_ack_message(ctx: Context, message_id: str) -> dict[str, Any]:

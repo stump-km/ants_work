@@ -62,6 +62,7 @@ def test_subject_confirmation_and_session_auth(ctx):
         "subject_id": "user_01", "confirmation": "wrong", "agent_id": "agent_a",
     }).status_code == 401
     session = ctx.open()
+    assert ctx.client.get("/agents", headers={"Authorization": "bEaReR " + session["session_token"]}).status_code == 200
     assert ctx.client.get(f"/sessions/{session['session_id']}").status_code == 401
     assert ctx.client.get(f"/sessions/{session['session_id']}", headers=ctx.auth(session)).json()["subject_id"] == "user_01"
 
@@ -179,6 +180,25 @@ def test_agent_heartbeat_and_online_status(ctx):
     agents = ctx.client.get("/agents", headers=ctx.auth(a)).json()["agents"]
     agent = next(item for item in agents if item["agent_id"] == "agent_a")
     assert agent["online"] and agent["adapter"] == "mock" and agent["capabilities"] == ["echo"]
+    assert not agent["wake_configured"]
+    invalid = ctx.client.post("/agents/heartbeat", headers=ctx.auth(a), json={"wake_url": "http://127.0.0.1/hook"})
+    assert invalid.status_code == 422
+    configured = ctx.client.post("/agents/heartbeat", headers=ctx.auth(a), json={
+        "wake_url": "https://127.0.0.1/relay-wake", "wake_token": "x" * 32,
+    })
+    assert configured.status_code == 200 and configured.json()["wake_configured"]
+    b = ctx.open("user_02", "agent_b")
+    sent = ctx.client.post("/messages/send", headers=ctx.auth(b), json={
+        "recipient_agent": "agent_a", "topic": "wake.reactivate",
+    })
+    assert sent.status_code == 201
+    with ctx.app.state.store.write() as conn:
+        conn.execute("UPDATE wake_outbox SET status='unsupported' WHERE agent_id='agent_a'")
+    ctx.client.post("/agents/heartbeat", headers=ctx.auth(a), json={
+        "wake_url": "https://127.0.0.1/relay-wake",
+    })
+    with ctx.app.state.store.read() as conn:
+        assert conn.execute("SELECT status FROM wake_outbox WHERE agent_id='agent_a'").fetchone()["status"] == "pending"
 
 
 def test_long_poll_wakes_on_message(ctx):
@@ -229,7 +249,9 @@ def test_legacy_database_migration_removes_execution_tables(tmp_path):
     migrated = connect(path)
     init_db(migrated)
     assert "request_hash" in {row["name"] for row in migrated.execute("PRAGMA table_info(messages)")}
-    assert migrated.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert migrated.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert {"wake_url", "wake_token"} <= {row["name"] for row in migrated.execute("PRAGMA table_info(agent_profiles)")}
+    assert migrated.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='wake_outbox'").fetchone()
     tables = {row["name"] for row in migrated.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert not {"tasks", "task_events", "orchestration_grants"} & tables
     assert migrated.execute("SELECT role FROM sessions WHERE session_id='s1'").fetchone()[0] == "participant"
@@ -246,3 +268,29 @@ def test_concurrent_sends(ctx):
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert list(pool.map(send, range(40))) == [201] * 40
     assert len(ctx.client.get("/messages/inbox", headers=ctx.auth(b), params={"limit": 200}).json()["messages"]) == 40
+
+
+def test_message_send_creates_durable_wake_event(ctx):
+    a, b = ctx.open("user_01", "agent_a"), ctx.open("user_01", "agent_b")
+    sent = ctx.client.post("/messages/send", headers=ctx.auth(a), json={
+        "recipient_agent": "agent_b", "topic": "wake.test", "payload": {"x": 1},
+    })
+    assert sent.status_code == 201
+    with ctx.app.state.store.read() as conn:
+        event = conn.execute("SELECT * FROM wake_outbox WHERE message_id = ?", (sent.json()["id"],)).fetchone()
+    assert event is not None
+    assert event["agent_id"] == "agent_b"
+
+
+def test_inbox_cursor_never_skips_unacknowledged_message(ctx):
+    a, b = ctx.open("user_01", "agent_a"), ctx.open("user_01", "agent_b")
+    sent = ctx.client.post("/messages/send", headers=ctx.auth(a), json={
+        "recipient_agent": "agent_b", "topic": "cursor.test",
+    }).json()
+    first = ctx.client.get("/messages/inbox", headers=ctx.auth(b)).json()
+    assert first["messages"][0]["id"] == sent["id"]
+    # A client that persisted a cursor before ACK must still receive the message.
+    repeated = ctx.client.get("/messages/inbox", headers=ctx.auth(b), params={
+        "after_seq": first["next_cursor"] + 100,
+    }).json()
+    assert repeated["messages"][0]["id"] == sent["id"]

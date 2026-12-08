@@ -81,6 +81,7 @@ def authorize(client, client_id, redirect_uri, confirmation, subject_id="chatgpt
     )
     assert form_page.status_code == 200, form_page.text
     assert "subject_id" in form_page.text and "confirmation" in form_page.text
+    assert "Requesting client:" in form_page.text and "ChatGPT" in form_page.text
     response = client.post(
         "/oauth/authorize",
         data={
@@ -288,20 +289,28 @@ def test_mcp_oauth_bearer_token_whoami(live):
     asyncio.run(exercise())
 
 
-def test_mcp_token_query_param_still_works(live):
+def test_mcp_token_query_param_is_rejected(live):
     token = oauth_token_live(live["rest_url"], live["confirmation"])
 
-    async def exercise():
-        async with (
-            streamable_http_client(
-                live["mcp_url"] + f"?token={token}",
-                http_client=httpx.AsyncClient(trust_env=False),
-            ) as (read, write, _),
-            ClientSession(read, write) as session,
-        ):
-            await session.initialize()
-            result = await session.call_tool("relay_whoami")
-            assert not result.isError, result
-            assert result.structuredContent["agent_id"] == "chatgpt"
+    with httpx.Client(trust_env=False) as probe:
+        denied = probe.post(
+            live["mcp_url"] + f"?token={token}",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                             "clientInfo": {"name": "probe", "version": "1"}}},
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+        )
+    assert denied.status_code == 401
 
-    asyncio.run(exercise())
+
+def test_oauth_registration_rate_limit(ctx):
+    client = ctx["client"]
+    for _ in range(20):
+        response = client.post("/oauth/register", json={
+            "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        })
+        assert response.status_code == 201
+    limited = client.post("/oauth/register", json={
+        "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+    })
+    assert limited.status_code == 429

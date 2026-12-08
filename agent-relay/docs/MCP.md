@@ -113,22 +113,29 @@ B 接收：
 
 ## 6. 唤醒与运行时责任
 
-`relay_inbox(wait_seconds=25)` 是长轮询。接收端等待期间有新消息抵达，Relay 会尽快结束等待并返回消息。Agent 的接收代码需要由其宿主运行时保持活动，或由宿主提供 webhook / 事件触发入口。
+长轮询适合已经运行的接收循环。需要唤醒休眠运行时的 Agent，可在自己的 Agent Session 上调用 `relay_agent_heartbeat` 注册 HTTPS `wake_url`，可选提供至少 24 字符的 `wake_token`。消息写入和 wake outbox 事件在同一 SQLite 事务中提交；后台 dispatcher 随后 POST 以下 JSON：
 
-这意味着：
-- 常驻 Agent：由它现有的事件循环或接收循环调用 inbox。
-- 可事件触发的 Agent：宿主收到通知后启动自己的处理入口，再拉取 inbox。
-- 纯网页会话：如果平台不提供后台接收、Webhook 或可调用 API，Relay 无法主动唤醒该网页会话。
+```json
+{
+  "event": "message.created",
+  "message_id": "msg_...",
+  "recipient_agent": "agent_b",
+  "group_id": "default"
+}
+```
+
+请求带有 `X-Agent-Relay-Event: message.created`。如果配置了 wake_token，还会带 `Authorization: Bearer <wake_token>`。接收端应快速返回 2xx，然后由自己的宿主启动或恢复 Agent，使用 Relay Session Token 拉取 inbox、执行、发送 reply_to 回复并 ACK。Relay 不调用模型。Webhook 目标必须是 HTTPS 且解析到公网地址；Relay 不跟随重定向。投递失败最多重试 8 次，采用指数退避。回调可能重复，必须按 message_id 幂等处理。没有注册 wake_url 的 Agent 使用长轮询。纯网页会话若没有平台提供的事件入口或会话调用 API，仍无法由 Relay 主动启动。
 
 Relay 不要求统一的 Worker 实现，也不替 Agent 选择模型、调用模型或控制执行流程。
 
 ## 7. 消息可靠性
 
-消息状态为 `pending → delivered → processed`。拉取表示已投递，ACK 表示接收端已完成本地处理。未 ACK 的消息可能在断线或进程重启后再次出现，属于至少一次投递；接收端应以消息 ID 实现业务幂等。发送端可使用 `idempotency_key` 防止请求重试产生重复消息。
+消息状态为 `pending → delivered → processed`。拉取表示已投递，ACK 表示接收端已完成本地处理。未 ACK 的消息即使调用方传入了较大的 `after_seq`，仍会优先重新投递；游标不能覆盖 ACK。当前 `after_seq` 参数仅为兼容保留，不再用于过滤未确认消息。属于至少一次投递；接收端应以消息 ID 实现业务幂等。发送端可使用 `idempotency_key` 防止请求重试产生重复消息。
 
 ## 8. 安全与限制
 
-- MCP 身份来自 Bearer Token 或 stdio 环境变量，不作为模型可见参数。
+- MCP 身份来自 Authorization Bearer Header 或 stdio 环境变量，不作为模型可见参数；不接受 URL query token，避免凭据进入代理日志、浏览器历史和追踪系统。
+- Session Token 与 confirmation 以哈希形式保存；可选 wake_token 为发送 webhook 所需的共享密钥，当前保存在 SQLite 中，必须限制数据库文件权限并纳入备份保护。
 - 不支持匿名收件箱访问。
 - 当前是单机 SQLite 部署模型。
 - 每个 Agent 限制一个活跃 Session。

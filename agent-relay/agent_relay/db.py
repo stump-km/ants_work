@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS subjects (
     subject_id TEXT PRIMARY KEY,
@@ -53,8 +53,24 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     adapter TEXT NOT NULL DEFAULT 'generic',
     capabilities TEXT NOT NULL DEFAULT '[]',
     last_seen_at INTEGER,
+    wake_url TEXT,
+    wake_token TEXT,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wake_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+    agent_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'sent', 'unsupported', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    lease_until INTEGER,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wake_outbox_due ON wake_outbox(status, next_attempt_at, lease_until);
 CREATE TABLE IF NOT EXISTS oauth_clients (
     client_id TEXT PRIMARY KEY,
     client_name TEXT,
@@ -95,6 +111,11 @@ def init_db(conn: sqlite3.Connection) -> None:
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(messages)")}
     if "request_hash" not in columns:
         conn.execute("ALTER TABLE messages ADD COLUMN request_hash TEXT")
+    profile_columns = {row["name"] for row in conn.execute("PRAGMA table_info(agent_profiles)")}
+    if "wake_url" not in profile_columns:
+        conn.execute("ALTER TABLE agent_profiles ADD COLUMN wake_url TEXT")
+    if "wake_token" not in profile_columns:
+        conn.execute("ALTER TABLE agent_profiles ADD COLUMN wake_token TEXT")
     # Remove legacy execution/orchestration state. Messages remain intact.
     conn.execute("DROP TABLE IF EXISTS task_events")
     conn.execute("DROP TABLE IF EXISTS tasks")
