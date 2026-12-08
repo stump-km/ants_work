@@ -267,3 +267,17 @@ def test_message_send_creates_durable_wake_event(ctx):
         event = conn.execute("SELECT * FROM wake_outbox WHERE message_id = ?", (sent.json()["id"],)).fetchone()
     assert event is not None
     assert event["agent_id"] == "agent_b"
+
+
+def test_inbox_cursor_never_skips_unacknowledged_message(ctx):
+    a, b = ctx.open("user_01", "agent_a"), ctx.open("user_01", "agent_b")
+    sent = ctx.client.post("/messages/send", headers=ctx.auth(a), json={
+        "recipient_agent": "agent_b", "topic": "cursor.test",
+    }).json()
+    first = ctx.client.get("/messages/inbox", headers=ctx.auth(b)).json()
+    assert first["messages"][0]["id"] == sent["id"]
+    # A client that persisted a cursor before ACK must still receive the message.
+    repeated = ctx.client.get("/messages/inbox", headers=ctx.auth(b), params={
+        "after_seq": first["next_cursor"] + 100,
+    }).json()
+    assert repeated["messages"][0]["id"] == sent["id"]
