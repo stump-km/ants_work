@@ -103,9 +103,12 @@ class RelayClient:
 
     def agent_heartbeat(
         self, token: str, adapter: str | None = None, capabilities: list[str] | None = None,
+        wake_url: str | None = None, wake_token: str | None = None,
     ) -> dict[str, Any]:
         return self._request(
-            "POST", "/agents/heartbeat", {"adapter": adapter, "capabilities": capabilities}, token,
+            "POST", "/agents/heartbeat",
+            {"adapter": adapter, "capabilities": capabilities, "wake_url": wake_url, "wake_token": wake_token},
+            token,
         )
 
     def send(
