@@ -703,9 +703,9 @@ subject was created). Nothing is stored in the browser.</p>
                 if not session["agent_id"]:
                     raise HTTPException(status.HTTP_400_BAD_REQUEST, "Session has no agent inbox")
                 rows = conn.execute(
-                    """SELECT * FROM messages WHERE recipient_agent = ? AND group_id = ? AND seq > ?
+                    """SELECT * FROM messages WHERE recipient_agent = ? AND group_id = ?
                        AND status != 'processed' ORDER BY seq LIMIT ?""",
-                    (session["agent_id"], session["group_id"], after_seq, limit),
+                    (session["agent_id"], session["group_id"], limit),
                 ).fetchall()
             if rows:
                 with store.write() as conn:
@@ -718,8 +718,8 @@ subject was created). Nothing is stored in the browser.</p>
                     if rows:
                         conn.execute(
                             """UPDATE messages SET status = 'delivered', delivered_at = COALESCE(delivered_at, ?)
-                               WHERE recipient_agent = ? AND group_id = ? AND seq > ? AND seq <= ? AND status = 'pending'""",
-                            (now_ms(), session["agent_id"], session["group_id"], after_seq, rows[-1]["seq"]),
+                               WHERE recipient_agent = ? AND group_id = ? AND seq <= ? AND status = 'pending'""",
+                            (now_ms(), session["agent_id"], session["group_id"], rows[-1]["seq"]),
                         )
                         messages = []
                         for row in rows:
