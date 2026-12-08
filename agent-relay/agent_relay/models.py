@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -54,6 +55,20 @@ class MessageAck(BaseModel):
 class AgentHeartbeat(BaseModel):
     adapter: str | None = Field(default=None, min_length=1, max_length=64)
     capabilities: list[Identifier] | None = Field(default=None, max_length=50)
+    wake_url: str | None = Field(default=None, max_length=2048)
+    wake_token: str | None = Field(default=None, min_length=24, max_length=512)
+
+    @field_validator("wake_url")
+    @classmethod
+    def validate_wake_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        parsed = urlparse(value)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("wake_url must be an HTTPS URL without embedded credentials")
+        if parsed.fragment:
+            raise ValueError("wake_url must not contain a fragment")
+        return value
 
 
 class MessageBatchSend(BaseModel):
